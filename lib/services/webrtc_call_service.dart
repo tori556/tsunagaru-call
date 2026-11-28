@@ -6,7 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 class WebRtcCallService {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
-  StreamSubscription<DocumentSnapshot>>? _docSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _docSub;
   final Set<String> _addedCandidates = <String>{};
   bool _remoteDescSet = false;
   bool _answerCreated = false;
@@ -30,7 +30,7 @@ class WebRtcCallService {
       }
 
       final config = <String, dynamic>{
-        'iceServers': >[
+        'iceServers': <Map<String, dynamic>>[
           <String, dynamic>{'urls': 'stun:stun.l.google.com:19302'},
           <String, dynamic>{'urls': 'stun:stun1.l.google.com:19302'},
         ],
@@ -58,7 +58,7 @@ class WebRtcCallService {
       _pc!.onIceCandidate = (RTCIceCandidate cand) {
         if (cand.candidate == null || _disposed) return;
         callDoc.set(<String, dynamic>{
-          myCandField: FieldValue.arrayUnion(>[
+          myCandField: FieldValue.arrayUnion(<Map<String, dynamic>>[
             <String, dynamic>{
               'candidate': cand.candidate,
               'sdpMid': cand.sdpMid,
