@@ -22,6 +22,9 @@ class AppStore extends ChangeNotifier {
   bool warnOnNonWifi = true;
   int defaultExpireHours = 0;
   bool showOnlineStatus = true;
+  bool isAppInForeground = true;
+  String? activeGroupId;
+  Timer? _presenceTimer;
   bool showLastSeen = true;
   bool shareTypingStatus = true;
   bool noiseCancellationEnabled = true;
@@ -88,6 +91,7 @@ class AppStore extends ChangeNotifier {
     await cloud.init(inviteId: myInviteId, displayName: myName);
     if (cloud.isReady) {
       _startCloudListeners();
+      _startPresenceHeartbeat();
     }
     notifyListeners();
  
@@ -212,6 +216,11 @@ class AppStore extends ChangeNotifier {
       ..clear()
       ..addAll(merged);
     save();
+      if (isAppInForeground &&
+        activeGroupId == groupId &&
+        (!lockEnabled || isUnlocked)) {
+      markAllRead(groupId);
+    }
   }
  
   String _generateInviteId() {
@@ -337,22 +346,80 @@ class AppStore extends ChangeNotifier {
     }
   }
  
+  void _startPresenceHeartbeat() {
+    _presenceTimer?.cancel();
+    unawaited(
+      cloud.setPresence(
+        online: isAppInForeground,
+        showOnline: showOnlineStatus,
+        showLastSeen: showLastSeen,
+      ),
+    );
+    _presenceTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!isAppInForeground || !cloud.isReady) return;
+      unawaited(
+        cloud.setPresence(
+          online: true,
+          showOnline: showOnlineStatus,
+          showLastSeen: showLastSeen,
+        ),
+      );
+    });
+  }
+
+  void setActiveGroup(String groupId) {
+    activeGroupId = groupId;
+    if (isAppInForeground && (!lockEnabled || isUnlocked)) {
+      markAllRead(groupId);
+    }
+  }
+
+  void clearActiveGroup(String groupId) {
+    if (activeGroupId == groupId) {
+      activeGroupId = null;
+    }
+  }
+
   void handleAppPaused() {
+    isAppInForeground = false;
     lastBackgroundedAt = DateTime.now();
+    unawaited(
+      cloud.setPresence(
+        online: false,
+        showOnline: showOnlineStatus,
+        showLastSeen: showLastSeen,
+      ),
+    );
     unawaited(_persistNow(syncProfile: false));
   }
  
   void handleAppResumed() {
-    if (!lockEnabled || lastBackgroundedAt == null) return;
-    final elapsed = DateTime.now().difference(lastBackgroundedAt!).inSeconds;
-    if (elapsed >= lockGraceSeconds) {
-      isUnlocked = false;
-      notifyListeners();
+    isAppInForeground = true;
+    unawaited(
+      cloud.setPresence(
+        online: true,
+        showOnline: showOnlineStatus,
+        showLastSeen: showLastSeen,
+      ),
+    );
+    if (lockEnabled && lastBackgroundedAt != null) {
+      final elapsed = DateTime.now().difference(lastBackgroundedAt!).inSeconds;
+      if (elapsed >= lockGraceSeconds) {
+        isUnlocked = false;
+        notifyListeners();
+        return;
+      }
+    }
+    if (activeGroupId != null && (!lockEnabled || isUnlocked)) {
+      markAllRead(activeGroupId!);
     }
   }
  
   void unlockApp() {
     isUnlocked = true;
+    if (isAppInForeground && activeGroupId != null) {
+      markAllRead(activeGroupId!);
+    }
     notifyListeners();
   }
  
@@ -397,7 +464,7 @@ class AppStore extends ChangeNotifier {
                 media: item.media,
                 viewOncePhoto: item.viewOncePhoto,
                 expiresAt: item.expiresAt,
-                readBy: <String>[item.sender],
+                readBy: <String>[],
               ),
             );
           }
@@ -620,7 +687,7 @@ class AppStore extends ChangeNotifier {
       viewOncePhoto: viewOncePhoto,
       expiresAt: expiresAt,
       scheduledFor: scheduleDelay != null ? sendAt : null,
-      readBy: <String>[myName],
+      readBy: <String>[],
       poll: poll,
     );
  
@@ -663,18 +730,23 @@ class AppStore extends ChangeNotifier {
   }
  
   void markAllRead(String groupId) {
+    if (!isAppInForeground) return;
+    if (lockEnabled && !isUnlocked) return;
     final g = findGroup(groupId);
     if (g == null) return;
+    final myUid = cloud.uid;
+    final readerKey = (myUid != null && myUid.isNotEmpty) ? myUid : myName;
     var changed = false;
     for (final m in g.messages) {
-      if (!m.readBy.contains(myName)) {
-        m.readBy.add(myName);
+      final isMine =
+          (myUid != null && myUid.isNotEmpty && m.senderId == myUid) ||
+              ((m.senderId == null || m.senderId!.isEmpty) &&
+                  m.sender == myName);
+      if (isMine) continue;
+      if (!m.readBy.contains(readerKey) && !m.readBy.contains(myName)) {
+        m.readBy.add(readerKey);
         changed = true;
-        unawaited(
-          cloud.updateMessageFieldsInCloud(groupId, m.id, <String, dynamic>{
-            'readBy': m.readBy,
-          }),
-        );
+        unawaited(cloud.markMessageReadInCloud(groupId, m.id, readerKey));
       }
     }
     if (changed) save();

@@ -47,13 +47,25 @@ class _ChatScreenState extends State<ChatScreen> {
  
   ChatGroup? get _group => widget.store.findGroup(widget.groupId);
  
+  StreamSubscription?>? _peerPresenceSub;
+  String? _watchedPeerUid;
+  Map<String, dynamic>? _peerPresence;
+  Timer? _presenceRefreshTimer;
+
   @override
   void initState() {
     super.initState();
+    widget.store.setActiveGroup(widget.groupId);
     final g = _group;
-    if (g != null && g.draft.isNotEmpty) {
-      _inputCtrl.text = g.draft;
+    if (g != null) {
+      if (g.draft.isNotEmpty) {
+        _inputCtrl.text = g.draft;
+      }
+      _ensurePeerPresenceWatch(g);
     }
+    _presenceRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
     _playerSub = _audioPlayer.playerStateStream.listen((PlayerState st) {
       if (st.processingState == ProcessingState.completed && mounted) {
         setState(() => _playingMessageId = null);
@@ -63,12 +75,79 @@ class _ChatScreenState extends State<ChatScreen> {
  
   @override
   void dispose() {
+    widget.store.clearActiveGroup(widget.groupId);
+    _peerPresenceSub?.cancel();
+    _presenceRefreshTimer?.cancel();
     _playerSub?.cancel();
     _inputCtrl.dispose();
     _searchCtrl.dispose();
     _recorder.dispose();
     _audioPlayer.dispose();
     super.dispose();
+  }
+
+  String? _resolveDirectPeerUid(ChatGroup group) {
+    final myUid = widget.store.cloud.uid;
+    if (myUid == null || myUid.isEmpty) return null;
+    final others = group.memberUids
+        .where((String u) => u.isNotEmpty && u != myUid)
+        .toSet()
+        .toList();
+    if (others.length == 1 && group.members.length <= 2) {
+      return others.first;
+    }
+    return null;
+  }
+
+  void _ensurePeerPresenceWatch(ChatGroup group) {
+    final peerUid = _resolveDirectPeerUid(group);
+    if (peerUid == _watchedPeerUid) return;
+    _watchedPeerUid = peerUid;
+    _peerPresenceSub?.cancel();
+    _peerPresenceSub = null;
+    _peerPresence = null;
+    if (peerUid == null) return;
+    _peerPresenceSub = widget.store.cloud
+        .watchUserPresence(peerUid)
+        .listen((Map<String, dynamic>? data) {
+      if (!mounted) return;
+      setState(() => _peerPresence = data);
+    });
+  }
+
+  String _formatPeerStatusLine(ChatGroup group) {
+    final peerUid = _resolveDirectPeerUid(group);
+    if (peerUid == null) {
+      return '${group.members.length}人';
+    }
+    final p = _peerPresence;
+    if (p == null) return 'オフライン';
+    final allowOnline = p['showOnlineStatus'] != false;
+    final allowLastSeen = p['showLastSeen'] != false;
+    final isFlagOnline = p['online'] == true;
+    final lastSeen = p['lastSeenAt'] as DateTime?;
+    final now = DateTime.now();
+    final isFresh =
+        lastSeen != null && now.difference(lastSeen).inSeconds <= 90;
+
+    if (allowOnline && isFlagOnline && isFresh) {
+      return 'オンライン';
+    }
+    if (allowLastSeen && lastSeen != null) {
+      final hh = lastSeen.hour.toString().padLeft(2, '0');
+      final mm = lastSeen.minute.toString().padLeft(2, '0');
+      final sameDay = lastSeen.year == now.year &&
+          lastSeen.month == now.month &&
+          lastSeen.day == now.day;
+      if (sameDay) {
+        return 'オフライン（最終接続 $hh:$mm）';
+      }
+      return 'オフライン（最終接続 ${lastSeen.month}/${lastSeen.day} $hh:$mm）';
+    }
+    if (!allowOnline && !allowLastSeen) {
+      return '${group.members.length}人';
+    }
+    return 'オフライン';
   }
  
   Future<void> _sendNow({Duration? delay}) async {
@@ -982,13 +1061,10 @@ class _ChatScreenState extends State<ChatScreen> {
           }
         }
  
+        _ensurePeerPresenceWatch(group);
         final statusLine = _isTyping && widget.store.shareTypingStatus
             ? '入力中...'
-            : widget.store.showOnlineStatus
-                ? 'オンライン'
-                : widget.store.showLastSeen
-                    ? '最終接続: たった今'
-                    : '${group.members.length}人';
+            : _formatPeerStatusLine(group);
  
         final activeExpire = _expireOverride ?? widget.store.defaultExpireHours;
  
@@ -1183,9 +1259,28 @@ class _ChatScreenState extends State<ChatScreen> {
                                     const Text('(編集済)',
                                         style: TextStyle(
                                             fontSize: 10, color: Colors.black54)),
-                                  Text('既読 ${m.readBy.length}',
+                                  if (((widget.store.cloud.uid != null &&
+                                              m.senderId ==
+                                                  widget.store.cloud.uid) ||
+                                          ((m.senderId == null ||
+                                                  m.senderId!.isEmpty) &&
+                                              m.sender ==
+                                                  widget.store.myName)) &&
+                                      m.readBy
+                                          .where((String r) =>
+                                              r.isNotEmpty &&
+                                              r != m.sender &&
+                                              (m.senderId == null ||
+                                                  r != m.senderId))
+                                          .toSet()
+                                          .isNotEmpty)
+                                    Text(
+                                      group.members.length <= 2
+                                          ? '既読'
+                                          : '既読 ${m.readBy.where((String r) => r.isNotEmpty && r != m.sender && (m.senderId == null || r != m.senderId)).toSet().length}',
                                       style: const TextStyle(
-                                          fontSize: 10, color: Colors.black54)),
+                                          fontSize: 10, color: Colors.black54),
+                                    ),
                                   if (m.expiresAt != null)
                                     Text('⏱ ${_remainingText(m.expiresAt!)}',
                                         style: const TextStyle(
