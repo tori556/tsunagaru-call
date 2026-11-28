@@ -101,11 +101,20 @@ jobs:
 
           if [ -n "${RELEASE_KEYSTORE_B64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
             KS_PATH="${RUNNER_TEMP}/tsunagaru_release.keystore"
-            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$KS_PATH"
+            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_PATH"
             chmod 600 "$KS_PATH"
             test -s "$KS_PATH" || { echo "[error] Decoded release.keystore is empty"; exit 1; }
-            LC_ALL=C keytool -list -keystore "$KS_PATH" -storepass:env RELEASE_STORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" | grep -q "PrivateKeyEntry" \
-              || { echo "[error] Invalid release.keystore or alias is not a PrivateKeyEntry"; exit 1; }
+            set +e
+            KT_OUT="$(LC_ALL=C keytool -J-Duser.language=en -list -keystore "$KS_PATH" -storepass:env RELEASE_STORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" 2>&1)"
+            KT_RC=$?
+            set -e
+            if [ "$KT_RC" -ne 0 ] || [[ "$KT_OUT" != *"PrivateKeyEntry"* ]]; then
+              echo "[error] keytool verification failed (exit=${KT_RC}, keystore_bytes=$(stat -c%s "$KS_PATH"))"
+              printf '%s\n' "$KT_OUT"
+              case "$RELEASE_KEY_ALIAS" in *[[:space:]]*) echo "[hint] RELEASE_KEY_ALIAS contains whitespace or newline." ;; esac
+              case "$RELEASE_STORE_PASSWORD" in *[[:space:]]*) echo "[hint] RELEASE_STORE_PASSWORD contains whitespace or newline." ;; esac
+              exit 1
+            fi
             echo "TSUNAGARU_RELEASE_KEYSTORE=${KS_PATH}" >> "$GITHUB_ENV"
             echo "TSUNAGARU_BUILD_MODE=release" >> "$GITHUB_ENV"
             echo "[secrets] Restored and verified release.keystore."
