@@ -456,6 +456,87 @@ class CloudSyncService {
     }
   }
  
+  Future<void> setPresence({
+    required bool online,
+    bool? showOnline,
+    bool? showLastSeen,
+  }) async {
+    if (!isReady || uid == null) return;
+    try {
+      final payload = <String, dynamic>{
+        'online': online,
+        'lastSeenAt': FieldValue.serverTimestamp(),
+      };
+      if (showOnline != null || showLastSeen != null) {
+        final privacy = <String, dynamic>{};
+        if (showOnline != null) privacy['showOnlineStatus'] = showOnline;
+        if (showLastSeen != null) privacy['showLastSeen'] = showLastSeen;
+        payload['privacy'] = privacy;
+      }
+      await FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .set(payload, SetOptions(merge: true));
+    } catch (e, s) {
+      ErrorGuard.record('オンライン状態の更新失敗: $e', s);
+    }
+  }
+
+  Future<void> markMessageReadInCloud(
+    String groupId,
+    String messageId,
+    String readerKey,
+  ) async {
+    if (!isReady || uid == null || readerKey.isEmpty) return;
+    try {
+      await FirebaseFirestore.instance
+          .collection('groups')
+          .doc(groupId)
+          .collection('messages')
+          .doc(messageId)
+          .set(
+            <String, dynamic>{
+              'readBy': FieldValue.arrayUnion(<String>[readerKey]),
+            },
+            SetOptions(merge: true),
+          );
+    } catch (e, s) {
+      ErrorGuard.record('既読状態の同期失敗: $e', s);
+    }
+  }
+
+  Stream?> watchUserPresence(String peerUid) {
+    if (!isReady || peerUid.isEmpty) {
+      return const Stream?>.empty();
+    }
+    return FirebaseFirestore.instance
+        .collection('users')
+        .doc(peerUid)
+        .snapshots()
+        .map((doc) {
+      if (!doc.exists) return null;
+      final data = doc.data();
+      if (data == null) return null;
+      final rawPrivacy = data['privacy'];
+      final privacy = rawPrivacy is Map
+          ? Map<String, dynamic>.from(rawPrivacy)
+          : const <String, dynamic>{};
+      DateTime? lastSeen;
+      final rawTs = data['lastSeenAt'];
+      if (rawTs is Timestamp) {
+        lastSeen = rawTs.toDate();
+      } else if (rawTs is String) {
+        lastSeen = DateTime.tryParse(rawTs);
+      }
+      return <String, dynamic>{
+        'online': data['online'] == true,
+        'lastSeenAt': lastSeen,
+        'showOnlineStatus': privacy['showOnlineStatus'] != false,
+        'showLastSeen': privacy['showLastSeen'] != false,
+      };
+    });
+  }
+
   Future<void> updateCallStatus(String callId, String status) async {
     if (!isReady) return;
     try {

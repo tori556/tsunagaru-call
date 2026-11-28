@@ -74,7 +74,8 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
       _store.handleAppPaused();
     } else if (state == AppLifecycleState.resumed) {
       _store.handleAppResumed();
@@ -674,7 +675,6 @@ class _MainShellState extends State<MainShell> {
                 ],
               ),
               onTap: () {
-                widget.store.markAllRead(group.id);
                 Navigator.of(context).push<void>(
                   MaterialPageRoute<void>(
                     builder: (_) =>
