@@ -49,12 +49,20 @@ def configureReleaseSigning = { ext ->
     def relKs = System.getenv("TSUNAGARU_RELEASE_KEYSTORE")
     if (!relKs) return
     def ksFile = new File(relKs)
-    if (!ksFile.exists()) return
+    if (!ksFile.exists() || ksFile.length() == 0L) {
+        throw new RuntimeException("[security-error] TSUNAGARU_RELEASE_KEYSTORE is missing or empty: " + relKs)
+    }
+    def storePass = System.getenv("TSUNAGARU_RELEASE_STORE_PASS")
+    def keyAliasVal = System.getenv("TSUNAGARU_RELEASE_KEY_ALIAS")
+    def keyPass = System.getenv("TSUNAGARU_RELEASE_KEY_PASS")
+    if (!storePass || !keyAliasVal || !keyPass) {
+        throw new RuntimeException("[security-error] Release signing environment variables are incomplete.")
+    }
     def sc = ext.signingConfigs.findByName("tsunagaruRelease") ?: ext.signingConfigs.create("tsunagaruRelease")
     sc.storeFile = ksFile
-    sc.storePassword = System.getenv("TSUNAGARU_RELEASE_STORE_PASS")
-    sc.keyAlias = System.getenv("TSUNAGARU_RELEASE_KEY_ALIAS")
-    sc.keyPassword = System.getenv("TSUNAGARU_RELEASE_KEY_PASS")
+    sc.storePassword = storePass
+    sc.keyAlias = keyAliasVal
+    sc.keyPassword = keyPass
     ext.buildTypes.getByName("release").signingConfig = sc
 }
 
@@ -63,33 +71,31 @@ gradle.beforeProject { proj ->
         proj.plugins.withId(pluginId) {
             def earlyExt = proj.extensions.findByName("android")
             if (earlyExt != null) ensureNamespace(proj, earlyExt)
-            def hooked = false
+
+            def ac = null
             try {
-                def ac = proj.extensions.findByName("androidComponents")
-                if (ac != null) {
-                    ac.finalizeDsl { ext ->
+                ac = proj.extensions.findByName("androidComponents")
+            } catch (Throwable ignored) {}
+
+            if (ac != null) {
+                ac.finalizeDsl { ext ->
+                    ensureCompileSdk(proj, ext)
+                    ensureNamespace(proj, ext)
+                    if (pluginId == "com.android.application") {
+                        configureReleaseSigning(ext)
+                    }
+                }
+            } else {
+                proj.afterEvaluate {
+                    def ext = proj.extensions.findByName("android")
+                    if (ext != null) {
                         ensureCompileSdk(proj, ext)
                         ensureNamespace(proj, ext)
                         if (pluginId == "com.android.application") {
                             configureReleaseSigning(ext)
                         }
                     }
-                    hooked = true
                 }
-            } catch (Throwable ignored) {}
-            if (!hooked) {
-                try {
-                    proj.afterEvaluate {
-                        def ext = proj.extensions.findByName("android")
-                        if (ext != null) {
-                            ensureCompileSdk(proj, ext)
-                            ensureNamespace(proj, ext)
-                            if (pluginId == "com.android.application") {
-                                configureReleaseSigning(ext)
-                            }
-                        }
-                    }
-                } catch (Throwable ignored) {}
             }
         }
     }

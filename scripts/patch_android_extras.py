@@ -32,6 +32,19 @@ if manifest.exists():
     mtxt = manifest.read_text(encoding="utf-8", errors="ignore")
     orig_m = mtxt
 
+    # 既存の READ_EXTERNAL_STORAGE に maxSdkVersion="32" が無ければ強制付与
+    def enforce_max_sdk32(match: re.Match) -> str:
+        tag = match.group(0)
+        if "android:maxSdkVersion" in tag:
+            return tag
+        return tag.replace("/>", ' android:maxSdkVersion="32" />')
+
+    mtxt = re.sub(
+        r'<uses-permission\b[^>]*android:name="android\.permission\.READ_EXTERNAL_STORAGE"[^>]*/>',
+        enforce_max_sdk32,
+        mtxt,
+    )
+
     permissions = [
         ("android.permission.INTERNET", ""),
         ("android.permission.ACCESS_NETWORK_STATE", ""),
@@ -42,7 +55,7 @@ if manifest.exists():
         ("android.permission.POST_NOTIFICATIONS", ""),
         ("android.permission.USE_BIOMETRIC", ""),
         ("android.permission.USE_FINGERPRINT", ""),
-        ("android.permission.REQUEST_INSTALL_PACKAGES", ""),  # アプリ内更新APKインストール用
+        ("android.permission.REQUEST_INSTALL_PACKAGES", ""),
         ("android.permission.USE_FULL_SCREEN_INTENT", ""),
         ("android.permission.FOREGROUND_SERVICE", ""),
         ("android.permission.FOREGROUND_SERVICE_MICROPHONE", ""),
@@ -57,18 +70,24 @@ if manifest.exists():
     perm_inserts = [
         f'    <uses-permission android:name="{perm}"{extra} />'
         for perm, extra in permissions
-        if perm not in mtxt
+        if f'android:name="{perm}"' not in mtxt
     ]
     if perm_inserts:
-        mtxt = re.sub(r"(<application\b)", "\n".join(perm_inserts) + "\n" + r"\1", mtxt, count=1)
+        mtxt = re.sub(r"(?m)^([ \t]*<application\b)", "\n".join(perm_inserts) + "\n" + r"\1", mtxt, count=1)
 
-    if "android:showWhenLocked" not in mtxt:
-        mtxt = re.sub(
-            r'(<activity[^>]*android:name="\.MainActivity")',
-            r'\1\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"',
-            mtxt,
-            count=1,
-        )
+    # MainActivity に showWhenLocked と turnScreenOn を個別に保証
+    def patch_main_activity(match: re.Match) -> str:
+        tag = match.group(0)
+        for attr in ("android:showWhenLocked", "android:turnScreenOn"):
+            if attr not in tag:
+                tag = tag.replace(
+                    'android:name=".MainActivity"',
+                    f'android:name=".MainActivity"\n            {attr}="true"',
+                    1,
+                )
+        return tag
+
+    mtxt = re.sub(r'<activity\b[^>]*android:name="\.MainActivity"[^>]*>', patch_main_activity, mtxt, count=1, flags=re.S)
 
     query_items = [
         ("works.jubilee.timetree", '        <package android:name="works.jubilee.timetree" />'),
@@ -83,9 +102,9 @@ if manifest.exists():
         if "</queries>" in mtxt:
             mtxt = mtxt.replace("</queries>", q_body + "    </queries>", 1)
         else:
-            mtxt = re.sub(r"(<application\b)", "    <queries>\n" + q_body + "    </queries>\n" + r"\1", mtxt, count=1)
+            mtxt = re.sub(r"(?m)^([ \t]*<application\b)", "    <queries>\n" + q_body + "    </queries>\n" + r"\1", mtxt, count=1)
 
-    # <application> タグ内のラベル設定＋セキュリティ強化属性（バックアップ無効・平文HTTP禁止）
+    # XML コメントを避けて行頭インデント付きの <application ...> タグのみを硬化
     def harden_application_tag(match: re.Match) -> str:
         tag = match.group(0)
         attrs = {
@@ -101,7 +120,10 @@ if manifest.exists():
                 tag = tag.replace("<application", f'<application\n        {attr}="{val}"', 1)
         return tag
 
-    mtxt = re.sub(r"<application\b[^>]*>", harden_application_tag, mtxt, count=1, flags=re.S)
+    mtxt, app_hits = re.subn(r"(?ms)^[ \t]*<application\b[^>]*>", harden_application_tag, mtxt, count=1)
+    if app_hits != 1:
+        print("[error] Could not locate <application> tag in AndroidManifest.xml", file=sys.stderr)
+        sys.exit(1)
 
     if mtxt != orig_m:
         manifest.write_text(mtxt, encoding="utf-8")
@@ -116,7 +138,19 @@ if gs_json.exists():
         ]
         print(f"[patch] google-services.json packages: {pkgs}")
     except Exception as exc:
-        print(f"[patch] Error reading google-services.json: {exc}", file=sys.stderr)
+        print(f"[error] Failed reading google-services.json: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    app_id = None
+    for afile in (Path("android/app/build.gradle.kts"), Path("android/app/build.gradle")):
+        if afile.exists():
+            atxt = afile.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'applicationId\s*=?\s*["\']([^"\']+)["\']', atxt)
+            if m:
+                app_id = m.group(1)
+                break
+    if app_id and pkgs and app_id not in pkgs:
+        print(f"[error] applicationId ({app_id}) not found in google-services.json ({pkgs})", file=sys.stderr)
         sys.exit(1)
 
     settings_applied = False
@@ -131,10 +165,15 @@ if gs_json.exists():
                 if sfile.suffix == ".kts"
                 else '    id "com.google.gms.google-services" version "4.4.2" apply false'
             )
-            # 行頭（列0）のトップレベル plugins { のみに限定して誤爆を防止
             new_stxt, n = re.subn(r"(?m)^(plugins\s*\{)", rf"\1\n{line}", stxt, count=1)
             if n > 0:
                 sfile.write_text(new_stxt, encoding="utf-8")
+                settings_applied = True
+                break
+
+    if not settings_applied:
+        for bfile in (Path("android/build.gradle.kts"), Path("android/build.gradle")):
+            if bfile.exists() and "com.google.gms:google-services" in bfile.read_text(encoding="utf-8", errors="ignore"):
                 settings_applied = True
                 break
 
@@ -156,7 +195,10 @@ if gs_json.exists():
                 app_applied = True
                 break
 
-    if settings_applied and app_applied:
-        print("[patch] Google Services plugin verified/enabled.")
-    else:
-        print(f"[patch] Warning: Google Services plugin auto-enable incomplete (settings={settings_applied}, app={app_applied})")
+    if not (settings_applied and app_applied):
+        print(
+            f"[error] Google Services plugin could not be enabled (settings={settings_applied}, app={app_applied})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print("[patch] Google Services plugin verified/enabled.")

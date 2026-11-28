@@ -1,4 +1,5 @@
 from __future__ import annotations
+import argparse
 import os
 import re
 import shutil
@@ -65,7 +66,6 @@ def ensure_android_platform(sdk_ver: int):
         return
     sdkmanager = find_sdkmanager(sdk_root)
     if sdkmanager:
-        # shell=False でインジェクションを完全防止
         subprocess.run(
             [sdkmanager, "--licenses"],
             input="y\n" * 100,
@@ -201,10 +201,10 @@ def run_build() -> tuple[int, str]:
 
     cmd = ["flutter", "build", "apk"]
     if is_release:
-        print("[security] Release keystore detected: building hardened --release APK with obfuscation")
+        print("[security] Release keystore active: building hardened --release APK with Dart obfuscation")
         cmd.extend(["--release", "--obfuscate", "--split-debug-info=build/app/outputs/symbols"])
     else:
-        print("[security-warn] Release signing secrets not set: building --debug APK (set RELEASE_KEYSTORE_B64 / RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD for hardened release builds)")
+        print("[security-warn] Release signing secrets not set: building --debug APK (configure RELEASE_KEYSTORE_B64 / RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD for hardened release builds)")
         cmd.append("--debug")
 
     cmd.extend([
@@ -249,15 +249,32 @@ def adapt_from_error(log_text: str) -> bool:
         changed = True
     return changed
 
-patch_all()
-ensure_pub_get()
-run_checks()
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checks-only", action="store_true")
+    parser.add_argument("--build-only", action="store_true")
+    args = parser.parse_args()
 
-for attempt in range(1, 4):
-    rc, log_text = run_build()
-    if rc == 0:
-        sys.exit(0)
-    if attempt < 3 and adapt_from_error(log_text):
+    if args.checks_only and args.build_only:
+        print("[error] Cannot specify both --checks-only and --build-only", file=sys.stderr)
+        sys.exit(2)
+
+    if not args.build_only:
         patch_all()
-    else:
-        sys.exit(rc)
+        ensure_pub_get()
+        run_checks()
+        if args.checks_only:
+            return
+
+    patch_all()
+    for attempt in range(1, 4):
+        rc, log_text = run_build()
+        if rc == 0:
+            return
+        if attempt < 3 and adapt_from_error(log_text):
+            patch_all()
+        else:
+            sys.exit(rc)
+
+if __name__ == "__main__":
+    main()

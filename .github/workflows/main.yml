@@ -7,10 +7,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: android-build-${{ github.ref }}
-  cancel-in-progress: true
-
 defaults:
   run:
     shell: bash
@@ -19,12 +15,14 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: android-build-${{ github.ref }}
+      cancel-in-progress: true
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     outputs:
-      apk_sha256: ${{ steps.hash_apk.outputs.apk_sha256 }}
+      apk_sha256: ${{ steps.verify_apk.outputs.apk_sha256 }}
+      build_mode: ${{ steps.verify_apk.outputs.build_mode }}
 
     steps:
       - name: Harden Runner (egress & integrity audit)
@@ -60,35 +58,6 @@ jobs:
           flutter-version: '3.50.1'
           cache: true
 
-      - name: Restore & verify signing keystore
-        env:
-          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
-          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.android"
-          chmod 700 "$HOME/.android"
-
-          if [ -n "${RELEASE_KEYSTORE_B64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
-            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$HOME/.android/release.keystore"
-            chmod 600 "$HOME/.android/release.keystore"
-            test -s "$HOME/.android/release.keystore" || { echo "[error] Decoded release.keystore is empty"; exit 1; }
-            keytool -list -keystore "$HOME/.android/release.keystore" -storepass:env RELEASE_STORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" >/dev/null || { echo "[error] Invalid release.keystore or alias/password"; exit 1; }
-            echo "TSUNAGARU_RELEASE_KEYSTORE=$HOME/.android/release.keystore" >> "$GITHUB_ENV"
-            echo "[secrets] Restored and verified release.keystore."
-          elif [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$HOME/.android/debug.keystore"
-            chmod 600 "$HOME/.android/debug.keystore"
-            test -s "$HOME/.android/debug.keystore" || { echo "[error] Decoded debug.keystore is empty"; exit 1; }
-            keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android >/dev/null || { echo "[error] Invalid debug.keystore"; exit 1; }
-            echo "[secrets] Restored and verified fixed debug.keystore."
-          else
-            echo "[warn] No signing keystore secret configured; falling back to default debug keystore."
-          fi
-
       - name: Prepare project, Firebase config & hardened manifest
         env:
           GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
@@ -111,114 +80,214 @@ jobs:
           python3 scripts/patch_android_extras.py
           yes | flutter doctor --android-licenses >/dev/null 2>&1 || true
 
-      - name: Analyze, test & build APK
+      - name: Analyze & run unit tests (isolated from signing secrets)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle/init.d"
+          cp scripts/tsunagaru_compat.gradle "$HOME/.gradle/init.d/tsunagaru_compat.gradle"
+          python3 scripts/apply_compat.py --checks-only
+
+      - name: Restore & verify signing keystore (post-test only)
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          chmod 700 "$HOME/.android"
+
+          if [ -n "${RELEASE_KEYSTORE_B64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
+            KS_PATH="${RUNNER_TEMP}/tsunagaru_release.keystore"
+            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            test -s "$KS_PATH" || { echo "[error] Decoded release.keystore is empty"; exit 1; }
+            LC_ALL=C keytool -list -keystore "$KS_PATH" -storepass:env RELEASE_STORE_PASSWORD -alias "$RELEASE_KEY_ALIAS" | grep -q "PrivateKeyEntry" \
+              || { echo "[error] Invalid release.keystore or alias is not a PrivateKeyEntry"; exit 1; }
+            echo "TSUNAGARU_RELEASE_KEYSTORE=${KS_PATH}" >> "$GITHUB_ENV"
+            echo "TSUNAGARU_BUILD_MODE=release" >> "$GITHUB_ENV"
+            echo "[secrets] Restored and verified release.keystore."
+          elif [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            KS_PATH="$HOME/.android/debug.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            test -s "$KS_PATH" || { echo "[error] Decoded debug.keystore is empty"; exit 1; }
+            LC_ALL=C keytool -list -keystore "$KS_PATH" -storepass android | grep -q "PrivateKeyEntry" \
+              || { echo "[error] Invalid debug.keystore"; exit 1; }
+            echo "TSUNAGARU_BUILD_MODE=debug" >> "$GITHUB_ENV"
+            echo "[secrets] Restored and verified fixed debug.keystore."
+          else
+            echo "TSUNAGARU_BUILD_MODE=debug" >> "$GITHUB_ENV"
+            echo "[warn] No signing keystore secret configured; falling back to default debug keystore."
+          fi
+
+      - name: Build & sign APK
         env:
           TSUNAGARU_RELEASE_STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
           TSUNAGARU_RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           TSUNAGARU_RELEASE_KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.gradle/init.d"
-          cp scripts/tsunagaru_compat.gradle "$HOME/.gradle/init.d/tsunagaru_compat.gradle"
-          python3 scripts/apply_compat.py
+          python3 scripts/apply_compat.py --build-only
 
-      - name: Compute APK SHA-256 digest
-        id: hash_apk
-        run: |
-          set -euo pipefail
-          APK_PATH=""
-          for cand in build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/app-debug.apk; do
-            if [ -s "$cand" ]; then
-              APK_PATH="$cand"
-              break
-            fi
-          done
-          if [ -z "$APK_PATH" ]; then
-            APK_PATH="$(find build/app/outputs/flutter-apk -maxdepth 2 -type f -name '*.apk' -print -quit)"
-          fi
-          test -s "$APK_PATH" || { echo "[error] Built APK not found"; exit 1; }
-          APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
-          echo "apk_path=${APK_PATH}" >> "$GITHUB_OUTPUT"
-          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
-          echo "[verify] Built APK: ${APK_PATH} (sha256=${APK_SHA256})"
-
-      - name: Generate SLSA Build Provenance Attestation
-        if: github.event.repository.private == false
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-path: ${{ steps.hash_apk.outputs.apk_path }}
-
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: tsunagaru-call-build-${{ github.run_number }}
-          path: ${{ steps.hash_apk.outputs.apk_path }}
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Wipe temporary signing & Firebase secrets
+      - name: Wipe signing keystores immediately after signing
         if: always()
         run: |
           set -euo pipefail
-          for f in "$HOME/.android/debug.keystore" "$HOME/.android/release.keystore" "android/app/google-services.json"; do
+          for f in "$HOME/.android/debug.keystore" "${RUNNER_TEMP}/tsunagaru_release.keystore"; do
             if [ -f "$f" ]; then
               shred -u "$f" 2>/dev/null || rm -f "$f"
             fi
           done
+
+      - name: Verify APK cryptographic signature, security flags & SHA-256
+        id: verify_apk
+        run: |
+          set -euo pipefail
+          MODE="${TSUNAGARU_BUILD_MODE:-debug}"
+          if [ "$MODE" = "release" ]; then
+            APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
+          else
+            APK_PATH="build/app/outputs/flutter-apk/app-debug.apk"
+          fi
+          if [ ! -s "$APK_PATH" ]; then
+            APK_PATH="$(find build/app/outputs/flutter-apk -maxdepth 2 -type f -name '*.apk' -print -quit)"
+          fi
+          test -s "$APK_PATH" || { echo "[error] Built APK not found"; exit 1; }
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name 'apksigner' 2>/dev/null | sort -V | tail -n 1 || true)"
+          AAPT2="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name 'aapt2' 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          if [ -n "$APKSIGNER" ]; then
+            CERT_INFO="$("$APKSIGNER" verify --print-certs "$APK_PATH")"
+            echo "[verify] apksigner signature verification passed."
+            if [ "$MODE" = "release" ] && printf '%s\n' "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+              echo "[security-error] Release APK is signed with Android Debug certificate!"
+              exit 1
+            fi
+          else
+            echo "[error] apksigner not found in Android SDK build-tools"
+            exit 1
+          fi
+
+          if [ "$MODE" = "release" ]; then
+            test -n "$AAPT2" || { echo "[error] aapt2 not found for release security verification"; exit 1; }
+            if "$AAPT2" dump badging "$APK_PATH" | grep -q '^application-debuggable$'; then
+              echo "[security-error] Release APK has android:debuggable=true!"
+              exit 1
+            fi
+            echo "[verify] Confirmed release APK is non-debuggable and signed with release key."
+          fi
+
+          APK_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
+          echo "apk_path=${APK_PATH}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "build_mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "[verify] Built APK: ${APK_PATH} (mode=${MODE}, sha256=${APK_SHA256})"
+
+      - name: Upload verified APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tsunagaru-call-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.verify_apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Wipe temporary Firebase config
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f "android/app/google-services.json" ]; then
+            shred -u "android/app/google-services.json" 2>/dev/null || rm -f "android/app/google-services.json"
+          fi
 
   publish-release:
     needs: build-android
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: android-release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
-      - name: Harden Runner (egress & integrity audit)
+      - name: Harden Runner (egress audit & sudo disabled)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2
         with:
           egress-policy: audit
+          disable-sudo: true
 
-      - name: Download built APK artifact
+      - name: Download verified APK artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: tsunagaru-call-build-${{ github.run_number }}
-          path: /tmp/apk-artifact
+          name: tsunagaru-call-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apk-artifact
 
-      - name: Verify APK SHA-256 & publish to GitHub Releases
+      - name: Verify APK SHA-256 & prepare release bundle
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EXPECTED_APK_SHA256: ${{ needs.build-android.outputs.apk_sha256 }}
+          BUILD_MODE: ${{ needs.build-android.outputs.build_mode }}
         run: |
           set -euo pipefail
-          APK_PATH="$(find /tmp/apk-artifact -maxdepth 2 -type f -name '*.apk' -print -quit)"
+          [[ "${GITHUB_RUN_NUMBER}" =~ ^[0-9]+$ ]] || { echo "[error] Invalid GITHUB_RUN_NUMBER"; exit 1; }
+
+          APK_PATH="$(find apk-artifact -maxdepth 2 -type f -name '*.apk' -print -quit)"
           test -s "$APK_PATH" || { echo "[error] APK not found in artifact"; exit 1; }
 
           ACTUAL_SHA256="$(sha256sum "$APK_PATH" | awk '{print $1}')"
           if [ -z "${EXPECTED_APK_SHA256:-}" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_APK_SHA256" ]; then
-            echo "[error] Artifact SHA-256 mismatch! expected=${EXPECTED_APK_SHA256:-empty} actual=${ACTUAL_SHA256}"
+            echo "[security-error] Artifact SHA-256 mismatch! expected=${EXPECTED_APK_SHA256:-empty} actual=${ACTUAL_SHA256}"
             exit 1
           fi
-          echo "[verify] Artifact integrity verified (sha256=${ACTUAL_SHA256})"
+          echo "[verify] Artifact integrity verified (mode=${BUILD_MODE}, sha256=${ACTUAL_SHA256})"
 
-          cp "$APK_PATH" /tmp/tsunagaru-latest.apk
-          (cd /tmp && sha256sum tsunagaru-latest.apk > SHA256SUMS.txt)
+          mkdir -p release-dist
+          cp "$APK_PATH" release-dist/tsunagaru-latest.apk
+          (cd release-dist && sha256sum tsunagaru-latest.apk > SHA256SUMS.txt)
 
           jq -n \
             --arg ver "1.0.${GITHUB_RUN_NUMBER}" \
             --argjson num "${GITHUB_RUN_NUMBER}" \
+            --arg mode "${BUILD_MODE}" \
             --arg updated "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
-            --arg notes "Build #${GITHUB_RUN_NUMBER}" \
+            --arg notes "Build #${GITHUB_RUN_NUMBER} (${BUILD_MODE})" \
             --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-android/tsunagaru-latest.apk" \
             --arg sha256 "${ACTUAL_SHA256}" \
-            '{versionName: $ver, buildNumber: $num, updatedAt: $updated, notes: $notes, apkUrl: $url, sha256: $sha256}' \
-            > /tmp/version.json
+            '{versionName: $ver, buildNumber: $num, buildMode: $mode, updatedAt: $updated, notes: $notes, apkUrl: $url, sha256: $sha256}' \
+            > release-dist/version.json
 
-          if gh release view latest-android >/dev/null 2>&1; then
-            gh release upload latest-android /tmp/tsunagaru-latest.apk /tmp/version.json /tmp/SHA256SUMS.txt --clobber
+      - name: Generate SLSA Build Provenance Attestation (isolated from untrusted build code)
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-dist/tsunagaru-latest.apk
+
+      - name: Publish latest APK, SHA256SUMS & metadata to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view latest-android --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload latest-android \
+              release-dist/tsunagaru-latest.apk \
+              release-dist/version.json \
+              release-dist/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
           else
-            gh release create latest-android /tmp/tsunagaru-latest.apk /tmp/version.json /tmp/SHA256SUMS.txt \
+            gh release create latest-android \
+              release-dist/tsunagaru-latest.apk \
+              release-dist/version.json \
+              release-dist/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
               --title "Latest Android Build" \
               --notes "Auto-published Android APK for in-app update checks."
           fi
