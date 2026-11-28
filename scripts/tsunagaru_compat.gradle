@@ -1,0 +1,96 @@
+def targetCompileSdk = (System.getenv("TSUNAGARU_COMPILE_SDK") ?: "36").toInteger()
+
+def ensureNamespace = { proj, ext ->
+    try {
+        def ns = null
+        try { ns = ext.namespace } catch (Throwable ignored) {}
+        if (ns == null || ns.toString().trim().isEmpty()) {
+            def manifestFile = proj.file("src/main/AndroidManifest.xml")
+            def pkg = null
+            if (manifestFile.exists()) {
+                def m = (manifestFile.text =~ /package\s*=\s*["']([^"']+)["']/)
+                if (m.find()) pkg = m.group(1)
+            }
+            if (!pkg) {
+                pkg = "jp.tsunagarucall.plugin." + proj.name.replaceAll(/[^a-zA-Z0-9_]/, "_").toLowerCase()
+            }
+            ext.namespace = pkg
+        }
+    } catch (Throwable ignored) {}
+}
+
+def ensureCompileSdk = { proj, ext ->
+    try {
+        Integer current = null
+        try {
+            if (ext.compileSdk != null) {
+                def m = (ext.compileSdk.toString() =~ /(\d+)/)
+                if (m.find()) current = m.group(1).toInteger()
+            }
+        } catch (Throwable ignored) {}
+        if (current == null) {
+            try {
+                def csv = ext.compileSdkVersion
+                if (csv != null) {
+                    def m = (csv.toString() =~ /(\d+)/)
+                    if (m.find()) current = m.group(1).toInteger()
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (current == null || current < targetCompileSdk) {
+            try { ext.compileSdk = targetCompileSdk } catch (Throwable ignored) {
+                try { ext.compileSdkVersion(targetCompileSdk) } catch (Throwable ignored2) {}
+            }
+        }
+    } catch (Throwable ignored) {}
+}
+
+def configureReleaseSigning = { ext ->
+    def relKs = System.getenv("TSUNAGARU_RELEASE_KEYSTORE")
+    if (!relKs) return
+    def ksFile = new File(relKs)
+    if (!ksFile.exists()) return
+    def sc = ext.signingConfigs.findByName("tsunagaruRelease") ?: ext.signingConfigs.create("tsunagaruRelease")
+    sc.storeFile = ksFile
+    sc.storePassword = System.getenv("TSUNAGARU_RELEASE_STORE_PASS")
+    sc.keyAlias = System.getenv("TSUNAGARU_RELEASE_KEY_ALIAS")
+    sc.keyPassword = System.getenv("TSUNAGARU_RELEASE_KEY_PASS")
+    ext.buildTypes.getByName("release").signingConfig = sc
+}
+
+gradle.beforeProject { proj ->
+    ["com.android.application", "com.android.library"].each { pluginId ->
+        proj.plugins.withId(pluginId) {
+            def earlyExt = proj.extensions.findByName("android")
+            if (earlyExt != null) ensureNamespace(proj, earlyExt)
+            def hooked = false
+            try {
+                def ac = proj.extensions.findByName("androidComponents")
+                if (ac != null) {
+                    ac.finalizeDsl { ext ->
+                        ensureCompileSdk(proj, ext)
+                        ensureNamespace(proj, ext)
+                        if (pluginId == "com.android.application") {
+                            configureReleaseSigning(ext)
+                        }
+                    }
+                    hooked = true
+                }
+            } catch (Throwable ignored) {}
+            if (!hooked) {
+                try {
+                    proj.afterEvaluate {
+                        def ext = proj.extensions.findByName("android")
+                        if (ext != null) {
+                            ensureCompileSdk(proj, ext)
+                            ensureNamespace(proj, ext)
+                            if (pluginId == "com.android.application") {
+                                configureReleaseSigning(ext)
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+}
