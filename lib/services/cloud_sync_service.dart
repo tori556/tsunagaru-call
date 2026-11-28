@@ -505,9 +505,9 @@ class CloudSyncService {
     }
   }
 
-  Stream?> watchUserPresence(String peerUid) {
+  Stream<Map<String, dynamic>?> watchUserPresence(String peerUid) {
     if (!isReady || peerUid.isEmpty) {
-      return const Stream?>.empty();
+      return const Stream<Map<String, dynamic>?>.empty();
     }
     return FirebaseFirestore.instance
         .collection('users')

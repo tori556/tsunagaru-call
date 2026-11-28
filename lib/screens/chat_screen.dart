@@ -47,7 +47,7 @@ class _ChatScreenState extends State<ChatScreen> {
  
   ChatGroup? get _group => widget.store.findGroup(widget.groupId);
  
-  StreamSubscription?>? _peerPresenceSub;
+  StreamSubscription<Map<String, dynamic>?>? _peerPresenceSub;
   String? _watchedPeerUid;
   Map<String, dynamic>? _peerPresence;
   Timer? _presenceRefreshTimer;
