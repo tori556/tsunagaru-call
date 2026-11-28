@@ -64,6 +64,13 @@ def configureReleaseSigning = { ext ->
     sc.keyAlias = keyAliasVal
     sc.keyPassword = keyPass
     ext.buildTypes.getByName("release").signingConfig = sc
+    def rulesFile = new File(ext.sourceSets.main.manifest.srcFile.parentFile.parentFile.parentFile, "proguard-rules.pro")
+    if (rulesFile.exists()) {
+        def relType = ext.buildTypes.getByName("release")
+        if (!relType.proguardFiles.contains(rulesFile)) {
+            relType.proguardFile(rulesFile)
+        }
+    }
 }
 
 gradle.beforeProject { proj ->

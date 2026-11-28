@@ -27,6 +27,29 @@ if src_main.exists():
         if txt != orig:
             jv.write_text(txt, encoding="utf-8")
 
+# R8 保護ルールを android/app/ へ配置
+pg_src = Path("scripts/proguard-rules.pro")
+if pg_src.exists() and Path("android/app").exists():
+    Path("android/app/proguard-rules.pro").write_text(pg_src.read_text(encoding="utf-8"), encoding="utf-8")
+    print("[patch] Installed android/app/proguard-rules.pro")
+
+# 外部の平文 HTTP は禁止しつつ、just_audio 等の端末内ループバック (127.0.0.1/localhost) のみ許可
+xml_dir = Path("android/app/src/main/res/xml")
+if Path("android/app/src/main").exists():
+    xml_dir.mkdir(parents=True, exist_ok=True)
+    (xml_dir / "network_security_config.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
+""",
+        encoding="utf-8",
+    )
+
 manifest = Path("android/app/src/main/AndroidManifest.xml")
 if manifest.exists():
     mtxt = manifest.read_text(encoding="utf-8", errors="ignore")
@@ -111,6 +134,7 @@ if manifest.exists():
             "android:label": "trancefer",
             "android:allowBackup": "false",
             "android:usesCleartextTraffic": "false",
+            "android:networkSecurityConfig": "@xml/network_security_config",
         }
         for attr, val in attrs.items():
             pattern = rf'{re.escape(attr)}="[^"]*"'

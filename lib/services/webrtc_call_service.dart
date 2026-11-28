@@ -6,6 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 class WebRtcCallService {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
+  MediaStream? _remoteStream;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _docSub;
   final Set<String> _addedCandidates = <String>{};
   bool _remoteDescSet = false;
@@ -22,7 +23,11 @@ class WebRtcCallService {
     try {
       onStatus('マイク・音声接続を準備中...');
       _localStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
-        'audio': true,
+        'audio': <String, dynamic>{
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+        },
         'video': video,
       });
       for (final track in _localStream!.getAudioTracks()) {
@@ -30,6 +35,7 @@ class WebRtcCallService {
       }
 
       final config = <String, dynamic>{
+        'sdpSemantics': 'unified-plan',
         'iceServers': <Map<String, dynamic>>[
           <String, dynamic>{'urls': 'stun:stun.l.google.com:19302'},
           <String, dynamic>{'urls': 'stun:stun1.l.google.com:19302'},
@@ -40,6 +46,30 @@ class WebRtcCallService {
       for (final track in _localStream!.getTracks()) {
         await _pc!.addTrack(track, _localStream!);
       }
+
+      _pc!.onTrack = (RTCTrackEvent event) {
+        if (_disposed) return;
+        if (event.streams.isNotEmpty) {
+          _remoteStream = event.streams.first;
+          for (final t in _remoteStream!.getAudioTracks()) {
+            t.enabled = true;
+          }
+        } else if (event.track.kind == 'audio') {
+          event.track.enabled = true;
+        }
+        Helper.setSpeakerphoneOn(true);
+      };
+
+      _pc!.onIceConnectionState = (RTCIceConnectionState state) {
+        if (_disposed) return;
+        if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+            state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+          Helper.setSpeakerphoneOn(true);
+          onStatus('通話中（音声接続完了）');
+        } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+          onStatus('音声接続に失敗しました');
+        }
+      };
 
       _pc!.onConnectionState = (RTCPeerConnectionState state) {
         if (_disposed) return;
@@ -152,6 +182,16 @@ class WebRtcCallService {
     _disposed = true;
     await _docSub?.cancel();
     _docSub = null;
+    try {
+      await Helper.setSpeakerphoneOn(false);
+    } catch (_) {}
+    if (_remoteStream != null) {
+      for (final track in _remoteStream!.getTracks()) {
+        track.stop();
+      }
+      await _remoteStream!.dispose();
+      _remoteStream = null;
+    }
     if (_localStream != null) {
       for (final track in _localStream!.getTracks()) {
         track.stop();
