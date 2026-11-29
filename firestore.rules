@@ -10,8 +10,14 @@ service cloud.firestore {
         && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberIds;
     }
 
+    match /appConfig/{docId} {
+      allow read, write: if isSignedIn();
+    }
+
     match /users/{userId} {
-      allow read, write: if isSignedIn() && request.auth.uid == userId;
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow write: if isSignedIn() && request.auth.uid == userId;
     }
 
     match /inviteIndex/{inviteId} {
@@ -52,6 +58,11 @@ service cloud.firestore {
         && isGroupMember(request.resource.data.groupId);
       allow read, update, delete: if isSignedIn()
         && isGroupMember(resource.data.groupId);
+
+      match /{subpath=**} {
+        allow read, write: if isSignedIn()
+          && isGroupMember(get(/databases/$(database)/documents/calls/$(callId)).data.groupId);
+      }
     }
 
     match /{document=**} {

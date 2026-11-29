@@ -95,6 +95,12 @@ class _SettingsTabState extends State<SettingsTab> {
   @override
   Widget build(BuildContext context) {
     final s = widget.store;
+    if (_pushUrlCtrl.text.isEmpty && s.pushServerUrl.isNotEmpty) {
+      _pushUrlCtrl.text = s.pushServerUrl;
+    }
+    if (_pushSecretCtrl.text.isEmpty && s.pushServerSecret.isNotEmpty) {
+      _pushSecretCtrl.text = s.pushServerSecret;
+    }
     return ListView(
       padding: const EdgeInsets.all(14),
       children: <Widget>[
@@ -225,15 +231,33 @@ class _SettingsTabState extends State<SettingsTab> {
               ),
               const Divider(height: 1),
               ListTile(
-                leading: const Icon(Icons.refresh, color: Color(0xFF1B8A5A)),
-                title: const Text('着信待機サービスを再確認'),
-                subtitle: const Text('権限変更後に状態を更新します'),
+                leading: Icon(
+                  (_ignoringBattery && _canFullScreen)
+                      ? Icons.verified
+                      : Icons.auto_fix_high,
+                  color: const Color(0xFF1B8A5A),
+                ),
+                title: const Text('未設定の着信権限をまとめて案内'),
+                subtitle: Text(
+                  (_ignoringBattery && _canFullScreen)
+                      ? 'すべての着信権限が許可済みです'
+                      : '足りない設定画面を順に開きます',
+                ),
                 trailing: FilledButton.tonal(
                   onPressed: () async {
                     await NativeCallBridge.startKeepAlive();
                     await _refreshCallReadyStatus();
+                    if (!_ignoringBattery) {
+                      await NativeCallBridge.openBatterySettings();
+                    } else if (!_canFullScreen) {
+                      await NativeCallBridge.openFullScreenSettings();
+                    }
+                    await Future<void>.delayed(const Duration(seconds: 1));
+                    await _refreshCallReadyStatus();
                   },
-                  child: const Text('更新'),
+                  child: Text(
+                    (_ignoringBattery && _canFullScreen) ? '更新' : '自動案内',
+                  ),
                 ),
               ),
             ],
@@ -281,19 +305,47 @@ class _SettingsTabState extends State<SettingsTab> {
                   spacing: 8,
                   runSpacing: 8,
                   children: <Widget>[
-                    FilledButton(
+                    FilledButton.icon(
+                      icon: const Icon(Icons.cloud_upload, size: 18),
                       onPressed: () async {
-                        s.pushServerUrl = _pushUrlCtrl.text.trim();
-                        s.pushServerSecret = _pushSecretCtrl.text.trim();
-                        s.cloud.pushServerUrl = s.pushServerUrl;
-                        s.cloud.pushServerSecret = s.pushServerSecret;
-                        await s.saveImmediate();
+                        final shared = await s.saveAndSharePushConfig(
+                          url: _pushUrlCtrl.text,
+                          secret: _pushSecretCtrl.text,
+                        );
                         if (!mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('プッシュ送信サーバー設定を保存しました')),
+                          SnackBar(
+                            content: Text(
+                              shared
+                                  ? '保存して全端末へ自動共有しました（他のスマホは入力不要です）'
+                                  : 'この端末に保存しました（オンライン接続時に自動共有してください）',
+                            ),
+                          ),
                         );
                       },
-                      child: const Text('連携設定を保存'),
+                      label: const Text('保存して全端末へ自動共有'),
+                    ),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.cloud_download, size: 18),
+                      onPressed: () async {
+                        final ok = await s.pullSharedPushConfig();
+                        if (!mounted) return;
+                        if (ok) {
+                          _pushUrlCtrl.text = s.pushServerUrl;
+                          _pushSecretCtrl.text = s.pushServerSecret;
+                          setState(() {});
+                        }
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              ok
+                                  ? 'クラウドから共有設定を自動取得しました'
+                                  : 'クラウドに共有設定がまだ登録されていません',
+                            ),
+                          ),
+                        );
+                      },
+                      label: const Text('クラウドから自動取得'),
                     ),
                     OutlinedButton(
                       onPressed: _testingPush

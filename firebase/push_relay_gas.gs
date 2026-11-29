@@ -1,6 +1,56 @@
 /**
  * trancefer 用 外部プッシュ送信サーバー（Google Apps Script・無料枠対応）
+ *
+ * 【かんたん自動セットアップ（1回だけ）】
+ * 1. 下の SERVICE_ACCOUNT_JSON = null; の null を消して、
+ *    FirebaseからダウンロードしたサービスアカウントJSONの中身を丸ごと貼り付けて保存。
+ * 2. 上部の関数選択で「autoSetupFromJson」を選び、「実行」を1回クリック。
+ *    -> 4つのスクリプトプロパティ（認証キー含む）がすべて自動登録されます。
+ * 3. 下の実行ログに表示された「認証キー（PUSH_SECRET）」を控える。
+ * 4. 安全のため、SERVICE_ACCOUNT_JSON を再び null に戻して保存。
+ * 5. 右上「デプロイ」->「新しいデプロイ」->「ウェブアプリ」
+ *    （実行するユーザー: 自分 / アクセスできるユーザー: 全員）でURLを発行。
+ * 6. あなたのスマホ1台目で URL と認証キーを入れ「保存して全端末へ自動共有」を押せば、
+ *    2台目・3台目・大人数のスマホはアプリを開くだけで自動設定されます。
  */
+
+var SERVICE_ACCOUNT_JSON = null;
+
+function autoSetupFromJson() {
+  if (!SERVICE_ACCOUNT_JSON || typeof SERVICE_ACCOUNT_JSON !== 'object') {
+    throw new Error('SERVICE_ACCOUNT_JSON に Firebase の JSON 内容をそのまま貼り付けてから実行してください。');
+  }
+  var projectId = String(SERVICE_ACCOUNT_JSON.project_id || '').trim();
+  var clientEmail = String(SERVICE_ACCOUNT_JSON.client_email || '').trim();
+  var privateKey = String(SERVICE_ACCOUNT_JSON.private_key || '').trim();
+
+  if (!projectId || !clientEmail || !privateKey) {
+    throw new Error('JSON に project_id / client_email / private_key が不足しています。');
+  }
+
+  var props = PropertiesService.getScriptProperties();
+  var secret = (props.getProperty('PUSH_SECRET') || '').trim();
+  if (!secret) {
+    secret = 'trf_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20);
+  }
+
+  props.setProperties({
+    PUSH_SECRET: secret,
+    FCM_PROJECT_ID: projectId,
+    FCM_CLIENT_EMAIL: clientEmail,
+    FCM_PRIVATE_KEY: privateKey
+  });
+
+  // OAuth トークン取得の疎通テストも自動実行
+  _getFcmAccessToken(props);
+
+  Logger.log('====================================================');
+  Logger.log('自動セットアップ完了！Firebase 認証テストも成功しました。');
+  Logger.log('アプリへ入力する認証キー（PUSH_SECRET）: ' + secret);
+  Logger.log('次の手順: SERVICE_ACCOUNT_JSON を null に戻して保存し、ウェブアプリとしてデプロイしてください。');
+  Logger.log('====================================================');
+}
+
 function doPost(e) {
   try {
     var props = PropertiesService.getScriptProperties();

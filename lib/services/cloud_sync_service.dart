@@ -71,6 +71,9 @@ class CloudSyncService {
  
   void Function(IncomingCallPayload payload)? onIncomingCall;
   void Function(String callId)? onCallCancelled;
+  void Function(String url, String secret)? onSharedPushConfigChanged;
+  bool sharedPushConfigSynced = false;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sharedConfigSub;
  
   Future<void> init({
     required String inviteId,
@@ -112,6 +115,8 @@ class CloudSyncService {
       }
  
       isReady = true;
+      unawaited(fetchSharedPushConfig());
+      _startListeningSharedPushConfig();
       statusLabel = 'Firebase 双方向クラウド同期有効';
  
       await syncUserProfile(inviteId: inviteId, displayName: displayName);
@@ -838,4 +843,80 @@ class CloudSyncService {
     }
     _msgSubs.clear();
   }
+
+  Future<bool> fetchSharedPushConfig() async {
+    if (!isReady) return false;
+    try {
+      final snap = await FirebaseFirestore.instance
+          .collection('appConfig')
+          .doc('pushRelay')
+          .get();
+      final data = snap.data();
+      if (data == null) return false;
+      final url = (data['pushServerUrl'] ?? '').toString().trim();
+      final secret = (data['pushServerSecret'] ?? '').toString().trim();
+      if (url.isEmpty) return false;
+      pushServerUrl = url;
+      pushServerSecret = secret;
+      sharedPushConfigSynced = true;
+      onSharedPushConfigChanged?.call(url, secret);
+      return true;
+    } catch (e, s) {
+      ErrorGuard.record('共有プッシュ設定の取得エラー: $e', s);
+      return false;
+    }
+  }
+
+  void _startListeningSharedPushConfig() {
+    if (!isReady) return;
+    _sharedConfigSub?.cancel();
+    _sharedConfigSub = FirebaseFirestore.instance
+        .collection('appConfig')
+        .doc('pushRelay')
+        .snapshots()
+        .listen(
+      (DocumentSnapshot<Map<String, dynamic>> snap) {
+        final data = snap.data();
+        if (data == null) return;
+        final url = (data['pushServerUrl'] ?? '').toString().trim();
+        final secret = (data['pushServerSecret'] ?? '').toString().trim();
+        if (url.isEmpty) return;
+        if (url != pushServerUrl || secret != pushServerSecret || !sharedPushConfigSynced) {
+          pushServerUrl = url;
+          pushServerSecret = secret;
+          sharedPushConfigSynced = true;
+          onSharedPushConfigChanged?.call(url, secret);
+        }
+      },
+      onError: (_) {},
+    );
+  }
+
+  Future<bool> publishSharedPushConfig({
+    required String url,
+    required String secret,
+  }) async {
+    final cleanUrl = url.trim();
+    final cleanSecret = secret.trim();
+    pushServerUrl = cleanUrl;
+    pushServerSecret = cleanSecret;
+    if (!isReady || cleanUrl.isEmpty) return false;
+    try {
+      await FirebaseFirestore.instance
+          .collection('appConfig')
+          .doc('pushRelay')
+          .set(<String, dynamic>{
+        'pushServerUrl': cleanUrl,
+        'pushServerSecret': cleanSecret,
+        'updatedBy': uid ?? '',
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      sharedPushConfigSynced = true;
+      return true;
+    } catch (e, s) {
+      ErrorGuard.record('共有プッシュ設定の配信エラー: $e', s);
+      return false;
+    }
+  }
+
 }

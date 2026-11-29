@@ -96,6 +96,16 @@ class AppStore extends ChangeNotifier {
       }
     };
  
+    cloud.onSharedPushConfigChanged = (String url, String secret) {
+      final changed = pushServerUrl != url || pushServerSecret != secret;
+      pushServerUrl = url;
+      pushServerSecret = secret;
+      if (changed) {
+        unawaited(saveImmediate());
+        notifyListeners();
+      }
+    };
+
     await cloud.init(inviteId: myInviteId, displayName: myName);
     if (cloud.isReady) {
       unawaited(NativeCallBridge.startKeepAlive());
@@ -944,4 +954,33 @@ class AppStore extends ChangeNotifier {
     cloud.dispose();
     super.dispose();
   }
+
+  Future<bool> saveAndSharePushConfig({
+    required String url,
+    required String secret,
+  }) async {
+    pushServerUrl = url.trim();
+    pushServerSecret = secret.trim();
+    cloud.pushServerUrl = pushServerUrl;
+    cloud.pushServerSecret = pushServerSecret;
+    await saveImmediate();
+    final shared = await cloud.publishSharedPushConfig(
+      url: pushServerUrl,
+      secret: pushServerSecret,
+    );
+    notifyListeners();
+    return shared;
+  }
+
+  Future<bool> pullSharedPushConfig() async {
+    final ok = await cloud.fetchSharedPushConfig();
+    if (ok) {
+      pushServerUrl = cloud.pushServerUrl;
+      pushServerSecret = cloud.pushServerSecret;
+      await saveImmediate();
+      notifyListeners();
+    }
+    return ok;
+  }
+
 }
