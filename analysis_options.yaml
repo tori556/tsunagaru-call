@@ -4,3 +4,7 @@ linter:
   rules:
     prefer_const_constructors: false
     use_build_context_synchronously: false
+
+analyzer:
+  errors:
+    deprecated_member_use: ignore
