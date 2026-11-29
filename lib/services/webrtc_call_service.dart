@@ -46,10 +46,8 @@ class _PeerSession {
   String? lastAnswerSdp;
   int lastReofferReqMs = 0;
   final Set<String> addedCandidates = <String>{};
-  final List<Map<String, dynamic>> pendingCandidates =
-      <Map<String, dynamic>>[];
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? connSub;
-  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? candSub;
+  final List> pendingCandidates =
+      >[];
 }
 
 class WebRtcCallService {
@@ -59,11 +57,8 @@ class WebRtcCallService {
   bool _renderersInitialized = false;
   bool hasLocalVideo = false;
 
-  final Map<String, _PeerSession> _peers =
-      <String, _PeerSession>{};
-
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _callDocSub;
-  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _participantsSub;
+  final Map<String, _PeerSession> _peers = <String, _PeerSession>{};
+  StreamSubscription<DocumentSnapshot>>? _callDocSub;
 
   String _callId = '';
   String _myPeerId = '';
@@ -74,6 +69,7 @@ class WebRtcCallService {
   bool _disposed = false;
   bool _remoteEndedNotified = false;
   bool _everHadRemotePeer = false;
+  Map<String, dynamic> _lastCallData = <String, dynamic>{};
 
   void Function(String)? _onStatus;
   void Function()? _onRemoteEnded;
@@ -115,6 +111,12 @@ class WebRtcCallService {
     } catch (_) {}
   }
 
+  Future<void> _activateCallAudioDelayed() async {
+    await _activateCallAudio();
+    await Future<void>.delayed(const Duration(milliseconds: 450));
+    await _activateCallAudio();
+  }
+
   Future<void> setSpeakerphoneOn(bool enabled) async {
     _speakerOn = enabled;
     if (_disposed) return;
@@ -149,7 +151,7 @@ class WebRtcCallService {
       }
       hasLocalVideo = enabled;
       _onMediaChanged?.call();
-      unawaited(_updateMyParticipantDoc());
+      unawaited(_updateMyParticipantField(active: true));
       return;
     }
 
@@ -159,7 +161,6 @@ class WebRtcCallService {
       return;
     }
 
-    // 音声通話の途中からカメラをONにした場合：映像トラックを追加して全相手と再ネゴシエーション
     try {
       final camStream = await navigator.mediaDevices.getUserMedia(
         <String, dynamic>{
@@ -185,7 +186,7 @@ class WebRtcCallService {
       localRenderer.srcObject = _localStream;
       hasLocalVideo = true;
       _onMediaChanged?.call();
-      unawaited(_updateMyParticipantDoc());
+      unawaited(_updateMyParticipantField(active: true));
 
       for (final session in _peers.values) {
         if (session.isOfferer) {
@@ -216,6 +217,7 @@ class WebRtcCallService {
     _disposed = false;
     _remoteEndedNotified = false;
     _everHadRemotePeer = false;
+    _lastCallData = <String, dynamic>{};
     _callId = callId;
     _isGroupCall = isGroupCall;
     _micEnabled = micOn;
@@ -235,17 +237,12 @@ class WebRtcCallService {
         : '自分';
 
     await _ensureBaseRenderers();
-    await _activateCallAudio();
 
     onStatus(video ? 'カメラ・マイクを準備中...' : 'マイクを準備中...');
     try {
       _localStream = await navigator.mediaDevices.getUserMedia(
         <String, dynamic>{
-          'audio': <String, dynamic>{
-            'echoCancellation': true,
-            'noiseSuppression': true,
-            'autoGainControl': true,
-          },
+          'audio': true,
           'video': video
               ? <String, dynamic>{
                   'facingMode': 'user',
@@ -257,7 +254,6 @@ class WebRtcCallService {
         },
       );
     } catch (_) {
-      // カメラ取得失敗時は音声のみでフォールバック
       _localStream = await navigator.mediaDevices.getUserMedia(
         <String, dynamic>{'audio': true, 'video': false},
       );
@@ -271,93 +267,125 @@ class WebRtcCallService {
     if (hasLocalVideo) {
       localRenderer.srcObject = _localStream;
     }
+    await _activateCallAudio();
     _onMediaChanged?.call();
 
     final callRef = FirebaseFirestore.instance.collection('calls').doc(_callId);
 
-    // 応答時は status を active にして着信を維持（複数人の途中参加に対応）
     if (!isCaller) {
       try {
         await callRef.set(<String, dynamic>{
           'status': 'active',
           'updatedAt': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
-      } catch (_) {}
+      } catch (e) {
+        onStatus('通話応答の同期に失敗: $e');
+      }
     }
 
-    await _updateMyParticipantDoc();
+    await _updateMyParticipantField(active: true);
     _emitStatus();
 
-    // 通話ドキュメント自体の終了監視
     _callDocSub = callRef.snapshots().listen(
-      (DocumentSnapshot<Map<String, dynamic>> snap) {
+      (DocumentSnapshot> snap) {
         if (_disposed || !snap.exists) return;
         final data = snap.data();
-        final st = (data?['status'] ?? '').toString();
-        if (st == 'ended' || st == 'cancelled') {
-          _notifyRemoteEndedOnce();
-        } else if (st == 'rejected' && !_isGroupCall && _peers.isEmpty) {
-          _notifyRemoteEndedOnce();
+        if (data == null) return;
+        _lastCallData = data;
+        unawaited(_handleCallDocSnapshot(data));
+      },
+      onError: (Object err) {
+        if (!_disposed) {
+          _onStatus?.call('通話同期エラー: $err');
         }
       },
-      onError: (_) {},
-    );
-
-    // 参加者リストを監視し、2人でも3人以上でも自動メッシュ接続
-    _participantsSub = callRef.collection('participants').snapshots().listen(
-      (QuerySnapshot<Map<String, dynamic>> qs) {
-        if (_disposed) return;
-        final activeIds = <String>{};
-        for (final doc in qs.docs) {
-          final data = doc.data();
-          if (data['active'] == false) continue;
-          final pid = doc.id;
-          if (pid == _myPeerId) continue;
-          activeIds.add(pid);
-          final pName = (data['displayName'] ?? '相手').toString();
-          if (_peers.containsKey(pid)) {
-            _peers[pid]!.displayName = pName;
-          } else {
-            _everHadRemotePeer = true;
-            unawaited(_startPeerSession(pid, pName));
-          }
-        }
-
-        final removed = _peers.keys
-            .where((String id) => !activeIds.contains(id))
-            .toList();
-        for (final id in removed) {
-          unawaited(_closePeerSession(id));
-        }
-
-        // 以前誰かと繋がっていて、他の全員が抜けた場合（1対1で相手が切った場合など）
-        if (_everHadRemotePeer && activeIds.isEmpty && _peers.isEmpty) {
-          _notifyRemoteEndedOnce();
-          return;
-        }
-        _emitStatus();
-        _onMediaChanged?.call();
-      },
-      onError: (_) {},
     );
   }
 
-  Future<void> _updateMyParticipantDoc() async {
-    if (_disposed || _callId.isEmpty || _myPeerId.isEmpty) return;
+  Future<void> _updateMyParticipantField({required bool active}) async {
+    if (_callId.isEmpty || _myPeerId.isEmpty) return;
     try {
-      await FirebaseFirestore.instance
-          .collection('calls')
-          .doc(_callId)
-          .collection('participants')
-          .doc(_myPeerId)
-          .set(<String, dynamic>{
-        'uid': _myPeerId,
-        'displayName': _myDisplayName,
-        'video': hasLocalVideo,
-        'active': true,
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (_) {}
+      await FirebaseFirestore.instance.collection('calls').doc(_callId).set(
+        <String, dynamic>{
+          'participants': <String, dynamic>{
+            _myPeerId: <String, dynamic>{
+              'uid': _myPeerId,
+              'displayName': _myDisplayName,
+              'video': hasLocalVideo,
+              'active': active,
+              'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+            },
+          },
+          'updatedAt': FieldValue.serverTimestamp(),
+        },
+        SetOptions(merge: true),
+      );
+    } catch (e) {
+      if (!_disposed) {
+        _onStatus?.call('参加登録エラー: $e');
+      }
+    }
+  }
+
+  Future<void> _handleCallDocSnapshot(Map<String, dynamic> data) async {
+    if (_disposed) return;
+
+    final st = (data['status'] ?? '').toString();
+    if (st == 'ended' || st == 'cancelled') {
+      _notifyRemoteEndedOnce();
+      return;
+    } else if (st == 'rejected' && !_isGroupCall && _peers.isEmpty) {
+      _notifyRemoteEndedOnce();
+      return;
+    }
+
+    final rawParticipants = data['participants'];
+    final activeIds = <String>{};
+    if (rawParticipants is Map) {
+      rawParticipants.forEach((dynamic key, dynamic value) {
+        final pid = key.toString();
+        if (pid.isEmpty || pid == _myPeerId) return;
+        if (value is! Map) return;
+        if (value['active'] == false) return;
+        activeIds.add(pid);
+        final pName = (value['displayName'] ?? '相手').toString();
+        if (_peers.containsKey(pid)) {
+          _peers[pid]!.displayName = pName;
+        } else {
+          _everHadRemotePeer = true;
+          unawaited(_startPeerSession(pid, pName));
+        }
+      });
+    }
+
+    final removed =
+        _peers.keys.where((String id) => !activeIds.contains(id)).toList();
+    for (final id in removed) {
+      await _closePeerSession(id);
+    }
+
+    if (_everHadRemotePeer && activeIds.isEmpty && _peers.isEmpty) {
+      _notifyRemoteEndedOnce();
+      return;
+    }
+
+    final rawMesh = data['mesh'];
+    if (rawMesh is Map) {
+      for (final session in _peers.values.toList()) {
+        final pairObj = rawMesh[session.pairId];
+        if (pairObj is Map) {
+          unawaited(
+            _handleConnectionUpdate(
+              session,
+              Map<String, dynamic>.from(pairObj),
+            ),
+          );
+        }
+      }
+    }
+
+    _emitStatus();
+    _onMediaChanged?.call();
   }
 
   void _emitStatus() {
@@ -367,11 +395,11 @@ class WebRtcCallService {
     if (total == 0) {
       _onStatus?.call(
         _isGroupCall
-            ? '呼び出し中...（グループメンバーが合流できます）'
+            ? '呼び出し中...（メンバーが合流できます）'
             : '相手の応答を待っています...',
       );
     } else if (connected == 0) {
-      _onStatus?.call('接続中...（参加 ${total + 1}人）');
+      _onStatus?.call('相手と接続中...（${total + 1}人）');
     } else {
       _onStatus?.call('通話中（${connected + 1}人参加）');
     }
@@ -409,16 +437,19 @@ class WebRtcCallService {
       }
 
       final config = <String, dynamic>{
-        'iceServers': <Map<String, dynamic>>[
+        'iceServers': >[
           <String, dynamic>{
             'urls': <String>[
               'stun:stun.l.google.com:19302',
               'stun:stun1.l.google.com:19302',
               'stun:stun2.l.google.com:19302',
+              'stun:stun3.l.google.com:19302',
+              'stun:stun4.l.google.com:19302',
             ],
           },
         ],
         'sdpSemantics': 'unified-plan',
+        'iceCandidatePoolSize': 4,
       };
 
       final pc = await createPeerConnection(config);
@@ -430,49 +461,47 @@ class WebRtcCallService {
         }
       }
 
-      final connRef = FirebaseFirestore.instance
-          .collection('calls')
-          .doc(_callId)
-          .collection('connections')
-          .doc(pairId);
-
       pc.onIceCandidate = (RTCIceCandidate cand) {
-        if (_disposed || cand.candidate == null || cand.candidate!.isEmpty) return;
+        if (_disposed || cand.candidate == null || cand.candidate!.isEmpty) {
+          return;
+        }
         unawaited(
-          connRef.collection('candidates').add(<String, dynamic>{
-            'from': _myPeerId,
-            'candidate': cand.candidate,
-            'sdpMid': cand.sdpMid,
-            'sdpMLineIndex': cand.sdpMLineIndex ?? 0,
-            'createdAt': FieldValue.serverTimestamp(),
-          }),
+          FirebaseFirestore.instance.collection('calls').doc(_callId).set(
+            <String, dynamic>{
+              'mesh': <String, dynamic>{
+                pairId: <String, dynamic>{
+                  'ice_$_myPeerId': FieldValue.arrayUnion(>[
+                    <String, dynamic>{
+                      'candidate': cand.candidate,
+                      'sdpMid': cand.sdpMid ?? '',
+                      'sdpMLineIndex': cand.sdpMLineIndex ?? 0,
+                    },
+                  ]),
+                },
+              },
+            },
+            SetOptions(merge: true),
+          ),
         );
       };
 
       pc.onTrack = (RTCTrackEvent event) {
         if (_disposed) return;
-        if (event.streams.isNotEmpty) {
-          session.remoteStream = event.streams.first;
-          session.renderer.srcObject = session.remoteStream;
-        }
-        if (event.track.kind == 'video') {
-          session.hasVideo = true;
-        }
-        session.connected = true;
-        unawaited(_activateCallAudio());
-        _emitStatus();
-        _onMediaChanged?.call();
+        unawaited(_handleRemoteTrack(session, event));
       };
 
       pc.onAddStream = (MediaStream stream) {
         if (_disposed) return;
         session.remoteStream = stream;
-        session.renderer.srcObject = stream;
+        for (final t in stream.getAudioTracks()) {
+          t.enabled = true;
+        }
         if (stream.getVideoTracks().isNotEmpty) {
           session.hasVideo = true;
         }
+        session.renderer.srcObject = stream;
         session.connected = true;
-        unawaited(_activateCallAudio());
+        unawaited(_activateCallAudioDelayed());
         _emitStatus();
         _onMediaChanged?.call();
       };
@@ -481,7 +510,7 @@ class WebRtcCallService {
         if (_disposed) return;
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
           session.connected = true;
-          unawaited(_activateCallAudio());
+          unawaited(_activateCallAudioDelayed());
           _emitStatus();
           _onMediaChanged?.call();
         } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
@@ -494,44 +523,61 @@ class WebRtcCallService {
         }
       };
 
-      // ICE Candidate の購読
-      session.candSub = connRef.collection('candidates').snapshots().listen(
-        (QuerySnapshot<Map<String, dynamic>> qs) {
-          if (_disposed) return;
-          for (final change in qs.docChanges) {
-            if (change.type != DocumentChangeType.added) continue;
-            final data = change.doc.data();
-            if (data == null) continue;
-            if ((data['from'] ?? '').toString() == _myPeerId) continue;
-            if (session.remoteDescSet) {
-              unawaited(_addIceCandidate(session, data));
-            } else {
-              session.pendingCandidates.add(data);
-            }
-          }
-        },
-        onError: (_) {},
-      );
-
-      // Offer / Answer の購読
-      session.connSub = connRef.snapshots().listen(
-        (DocumentSnapshot<Map<String, dynamic>> snap) {
-          if (_disposed || !snap.exists) return;
-          final data = snap.data();
-          if (data == null) return;
-          unawaited(_handleConnectionUpdate(session, data));
-        },
-        onError: (_) {},
-      );
-
       if (isOfferer) {
         await _createAndSendOffer(session);
       }
+
+      // すでに届いている Offer / Answer / ICE を即座に処理
+      final rawMesh = _lastCallData['mesh'];
+      if (rawMesh is Map && rawMesh[pairId] is Map) {
+        await _handleConnectionUpdate(
+          session,
+          Map<String, dynamic>.from(rawMesh[pairId] as Map),
+        );
+      }
+
       _emitStatus();
       _onMediaChanged?.call();
-    } catch (_) {
+    } catch (e) {
+      if (!_disposed) {
+        _onStatus?.call('WebRTC接続エラー: $e');
+      }
       await _closePeerSession(peerId);
     }
+  }
+
+  Future<void> _handleRemoteTrack(
+    _PeerSession session,
+    RTCTrackEvent event,
+  ) async {
+    if (_disposed) return;
+    event.track.enabled = true;
+
+    if (event.streams.isNotEmpty) {
+      session.remoteStream = event.streams.first;
+    } else {
+      session.remoteStream ??=
+          await createLocalMediaStream('remote_${session.peerId}');
+      await session.remoteStream!.addTrack(event.track);
+    }
+
+    if (session.remoteStream != null) {
+      for (final t in session.remoteStream!.getAudioTracks()) {
+        t.enabled = true;
+      }
+      if (session.remoteStream!.getVideoTracks().isNotEmpty) {
+        session.hasVideo = true;
+      }
+      session.renderer.srcObject = session.remoteStream;
+    }
+
+    if (event.track.kind == 'video') {
+      session.hasVideo = true;
+    }
+    session.connected = true;
+    unawaited(_activateCallAudioDelayed());
+    _emitStatus();
+    _onMediaChanged?.call();
   }
 
   Future<void> _createAndSendOffer(_PeerSession session) async {
@@ -544,33 +590,37 @@ class WebRtcCallService {
       });
       await pc.setLocalDescription(offer);
       session.lastOfferSdp = offer.sdp;
-      await FirebaseFirestore.instance
-          .collection('calls')
-          .doc(_callId)
-          .collection('connections')
-          .doc(session.pairId)
-          .set(<String, dynamic>{
-        'offer': <String, dynamic>{
-          'sdp': offer.sdp,
-          'type': offer.type,
-          'from': _myPeerId,
+      await FirebaseFirestore.instance.collection('calls').doc(_callId).set(
+        <String, dynamic>{
+          'mesh': <String, dynamic>{
+            session.pairId: <String, dynamic>{
+              'offer': <String, dynamic>{
+                'sdp': offer.sdp,
+                'type': offer.type,
+                'from': _myPeerId,
+                'ts': DateTime.now().millisecondsSinceEpoch,
+              },
+            },
+          },
         },
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
+        SetOptions(merge: true),
+      );
     } catch (_) {}
   }
 
   Future<void> _requestReofferFromOfferer(_PeerSession session) async {
     if (_disposed) return;
     try {
-      await FirebaseFirestore.instance
-          .collection('calls')
-          .doc(_callId)
-          .collection('connections')
-          .doc(session.pairId)
-          .set(<String, dynamic>{
-        'reofferRequestedMs': DateTime.now().millisecondsSinceEpoch,
-      }, SetOptions(merge: true));
+      await FirebaseFirestore.instance.collection('calls').doc(_callId).set(
+        <String, dynamic>{
+          'mesh': <String, dynamic>{
+            session.pairId: <String, dynamic>{
+              'reofferRequestedMs': DateTime.now().millisecondsSinceEpoch,
+            },
+          },
+        },
+        SetOptions(merge: true),
+      );
     } catch (_) {}
   }
 
@@ -579,79 +629,96 @@ class WebRtcCallService {
     Map<String, dynamic> data,
   ) async {
     final pc = session.pc;
-    if (_disposed || pc == null || session.applyingDesc) return;
+    if (_disposed || pc == null) return;
 
-    if (session.isOfferer) {
-      final reqMs = data['reofferRequestedMs'] is int
-          ? data['reofferRequestedMs'] as int
-          : 0;
-      if (reqMs > session.lastReofferReqMs) {
-        session.lastReofferReqMs = reqMs;
-        await _createAndSendOffer(session);
-        return;
-      }
+    if (!session.applyingDesc) {
+      if (session.isOfferer) {
+        final reqMs = data['reofferRequestedMs'] is int
+            ? data['reofferRequestedMs'] as int
+            : 0;
+        if (reqMs > session.lastReofferReqMs) {
+          session.lastReofferReqMs = reqMs;
+          await _createAndSendOffer(session);
+        }
 
-      final ans = data['answer'];
-      if (ans is Map) {
-        final sdp = (ans['sdp'] ?? '').toString();
-        final type = (ans['type'] ?? 'answer').toString();
-        if (sdp.isNotEmpty && sdp != session.lastAnswerSdp) {
-          session.applyingDesc = true;
-          try {
-            await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
-            session.lastAnswerSdp = sdp;
-            session.remoteDescSet = true;
-            await _flushPendingCandidates(session);
-          } catch (_) {
-          } finally {
-            session.applyingDesc = false;
+        final ans = data['answer'];
+        if (ans is Map) {
+          final sdp = (ans['sdp'] ?? '').toString();
+          final type = (ans['type'] ?? 'answer').toString();
+          if (sdp.isNotEmpty && sdp != session.lastAnswerSdp) {
+            session.applyingDesc = true;
+            try {
+              await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+              session.lastAnswerSdp = sdp;
+              session.remoteDescSet = true;
+              await _flushPendingCandidates(session);
+            } catch (_) {
+            } finally {
+              session.applyingDesc = false;
+            }
+          }
+        }
+      } else {
+        final off = data['offer'];
+        if (off is Map) {
+          final sdp = (off['sdp'] ?? '').toString();
+          final type = (off['type'] ?? 'offer').toString();
+          if (sdp.isNotEmpty && sdp != session.lastOfferSdp) {
+            session.applyingDesc = true;
+            try {
+              await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+              session.lastOfferSdp = sdp;
+              session.remoteDescSet = true;
+              await _flushPendingCandidates(session);
+              final answer = await pc.createAnswer(<String, dynamic>{
+                'offerToReceiveAudio': true,
+                'offerToReceiveVideo': true,
+              });
+              await pc.setLocalDescription(answer);
+              session.lastAnswerSdp = answer.sdp;
+              await FirebaseFirestore.instance
+                  .collection('calls')
+                  .doc(_callId)
+                  .set(
+                <String, dynamic>{
+                  'mesh': <String, dynamic>{
+                    session.pairId: <String, dynamic>{
+                      'answer': <String, dynamic>{
+                        'sdp': answer.sdp,
+                        'type': answer.type,
+                        'from': _myPeerId,
+                        'ts': DateTime.now().millisecondsSinceEpoch,
+                      },
+                    },
+                  },
+                },
+                SetOptions(merge: true),
+              );
+            } catch (_) {
+            } finally {
+              session.applyingDesc = false;
+            }
           }
         }
       }
-    } else {
-      final off = data['offer'];
-      if (off is Map) {
-        final sdp = (off['sdp'] ?? '').toString();
-        final type = (off['type'] ?? 'offer').toString();
-        if (sdp.isNotEmpty && sdp != session.lastOfferSdp) {
-          session.applyingDesc = true;
-          try {
-            await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
-            session.lastOfferSdp = sdp;
-            session.remoteDescSet = true;
-            await _flushPendingCandidates(session);
-            final answer = await pc.createAnswer(<String, dynamic>{
-              'offerToReceiveAudio': true,
-              'offerToReceiveVideo': true,
-            });
-            await pc.setLocalDescription(answer);
-            session.lastAnswerSdp = answer.sdp;
-            await FirebaseFirestore.instance
-                .collection('calls')
-                .doc(_callId)
-                .collection('connections')
-                .doc(session.pairId)
-                .set(<String, dynamic>{
-              'answer': <String, dynamic>{
-                'sdp': answer.sdp,
-                'type': answer.type,
-                'from': _myPeerId,
-              },
-              'updatedAt': FieldValue.serverTimestamp(),
-            }, SetOptions(merge: true));
-          } catch (_) {
-          } finally {
-            session.applyingDesc = false;
-          }
+    }
+
+    final remoteIce = data['ice_${session.peerId}'];
+    if (remoteIce is List) {
+      for (final raw in remoteIce) {
+        if (raw is! Map) continue;
+        final item = Map<String, dynamic>.from(raw);
+        if (session.remoteDescSet) {
+          await _addIceCandidate(session, item);
+        } else {
+          session.pendingCandidates.add(item);
         }
       }
     }
   }
 
   Future<void> _flushPendingCandidates(_PeerSession session) async {
-    final items = List<Map<String, dynamic>>.from(
-      session.pendingCandidates,
-    );
+    final items = List>.from(session.pendingCandidates);
     session.pendingCandidates.clear();
     for (final item in items) {
       await _addIceCandidate(session, item);
@@ -666,11 +733,12 @@ class WebRtcCallService {
     if (_disposed || pc == null) return;
     final candStr = (item['candidate'] ?? '').toString();
     if (candStr.isEmpty || !session.addedCandidates.add(candStr)) return;
+    final mid = item['sdpMid']?.toString();
     try {
       await pc.addCandidate(
         RTCIceCandidate(
           candStr,
-          item['sdpMid']?.toString(),
+          (mid == null || mid.isEmpty) ? null : mid,
           item['sdpMLineIndex'] is int ? item['sdpMLineIndex'] as int : 0,
         ),
       );
@@ -680,8 +748,6 @@ class WebRtcCallService {
   Future<void> _closePeerSession(String peerId) async {
     final session = _peers.remove(peerId);
     if (session == null) return;
-    await session.connSub?.cancel();
-    await session.candSub?.cancel();
     try {
       session.renderer.srcObject = null;
       if (session.rendererReady) {
@@ -698,24 +764,30 @@ class WebRtcCallService {
     _disposed = true;
 
     await _callDocSub?.cancel();
-    await _participantsSub?.cancel();
 
     final peerIds = _peers.keys.toList();
     for (final id in peerIds) {
       await _closePeerSession(id);
     }
 
-    // 自分の参加登録を削除し、他に誰も残っていなければ通話自体を終了
     if (_callId.isNotEmpty && _myPeerId.isNotEmpty) {
-      final callRef = FirebaseFirestore.instance.collection('calls').doc(_callId);
-      try {
-        await callRef.collection('participants').doc(_myPeerId).delete();
-      } catch (_) {}
+      await _updateMyParticipantField(active: false);
       if (notifyRemoteEnd) {
         try {
-          final remain = await callRef.collection('participants').get();
-          if (remain.docs.isEmpty) {
-            await callRef.set(<String, dynamic>{
+          var othersActive = false;
+          final rawParticipants = _lastCallData['participants'];
+          if (rawParticipants is Map) {
+            rawParticipants.forEach((dynamic k, dynamic v) {
+              if (k.toString() != _myPeerId && v is Map && v['active'] == true) {
+                othersActive = true;
+              }
+            });
+          }
+          if (!othersActive) {
+            await FirebaseFirestore.instance
+                .collection('calls')
+                .doc(_callId)
+                .set(<String, dynamic>{
               'status': 'ended',
               'endedAt': FieldValue.serverTimestamp(),
             }, SetOptions(merge: true));

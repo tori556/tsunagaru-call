@@ -365,6 +365,8 @@ class CloudSyncService {
           .collection('groups')
           .doc(group.id)
           .set(<String, dynamic>{
+        if (uid != null && fcmToken != null && fcmToken!.isNotEmpty)
+          'memberFcmTokens': <String, dynamic>{uid!: fcmToken!},
         'name': group.name,
         'category': group.category,
         'members': group.members,
@@ -677,6 +679,18 @@ class CloudSyncService {
         }
       } catch (_) {}
     }
+    try {
+      final gSnap = await fs.collection('groups').doc(group.id).get();
+      final gData = gSnap.data();
+      final rawMap = gData?['memberFcmTokens'];
+      if (rawMap is Map) {
+        rawMap.forEach((dynamic k, dynamic v) {
+          if (k.toString() == uid) return;
+          final ts = v.toString().trim();
+          if (ts.isNotEmpty) tokens.add(ts);
+        });
+      }
+    } catch (_) {}
     return tokens.toList();
   }
 

@@ -430,6 +430,7 @@ class _CallScreenState extends State<CallScreen> {
   }
  
   Widget _buildVideoTile({
+    required String tileKey,
     required String name,
     required String subtitle,
     required bool showVideo,
@@ -438,6 +439,7 @@ class _CallScreenState extends State<CallScreen> {
     required bool highlight,
   }) {
     return Container(
+      key: ValueKey<String>(tileKey),
       decoration: BoxDecoration(
         color: const Color(0xFF1F2B38),
         borderRadius: BorderRadius.circular(14),
@@ -453,6 +455,7 @@ class _CallScreenState extends State<CallScreen> {
           if (showVideo)
             rtc.RTCVideoView(
               renderer,
+              key: ValueKey<String>('view_$tileKey'),
               mirror: mirror,
               objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
             )
@@ -510,7 +513,7 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   Widget _buildCallStage(List<lk.Participant> liveParticipants) {
-    // 1. LiveKit 接続時は LiveKit の参加者グリッドを表示
+    // 1. LiveKit 接続時は参加者全員をグリッド表示
     if (liveParticipants.isNotEmpty) {
       return GridView.builder(
         padding: const EdgeInsets.all(12),
@@ -565,8 +568,9 @@ class _CallScreenState extends State<CallScreen> {
       );
     }
 
-    // 2. WebRTC 複数人同時通話（3人以上＝自分＋相手2人以上は全員グリッド表示）
     final peers = _webrtc.remotePeers;
+
+    // 2. 複数人通話（3人以上＝自分＋相手2人以上）：自分と相手全員の顔をグリッド表示
     if (peers.length >= 2) {
       return GridView.builder(
         padding: const EdgeInsets.all(12),
@@ -580,6 +584,7 @@ class _CallScreenState extends State<CallScreen> {
         itemBuilder: (_, int index) {
           if (index == 0) {
             return _buildVideoTile(
+              tileKey: 'self_${_camOn && _webrtc.hasLocalVideo}',
               name: '${widget.store.myName}（自分）',
               subtitle: _micOn ? 'マイクON' : 'ミュート',
               showVideo: _camOn && _webrtc.hasLocalVideo,
@@ -590,6 +595,7 @@ class _CallScreenState extends State<CallScreen> {
           }
           final peer = peers[index - 1];
           return _buildVideoTile(
+            tileKey: 'peer_${peer.peerId}_${peer.hasVideo}',
             name: peer.displayName,
             subtitle: peer.connected ? '通話中' : '接続中...',
             showVideo: peer.hasVideo,
@@ -601,7 +607,7 @@ class _CallScreenState extends State<CallScreen> {
       );
     }
 
-    // 3. WebRTC 1対1通話（相手1人）：相手全画面＋右上自分の小画面
+    // 3. 1対1通話（相手1人）：相手の顔を全画面表示＋右上に自分の小画面
     if (peers.length == 1) {
       final peer = peers.first;
       return Padding(
@@ -610,8 +616,9 @@ class _CallScreenState extends State<CallScreen> {
           fit: StackFit.expand,
           children: <Widget>[
             _buildVideoTile(
+              tileKey: 'peer_main_${peer.peerId}_${peer.hasVideo}',
               name: peer.displayName,
-              subtitle: peer.connected ? '通話中' : '接続中...',
+              subtitle: peer.connected ? '通話中' : '映像・音声を接続中...',
               showVideo: peer.hasVideo,
               renderer: peer.renderer,
               mirror: false,
@@ -632,6 +639,7 @@ class _CallScreenState extends State<CallScreen> {
                   clipBehavior: Clip.antiAlias,
                   child: rtc.RTCVideoView(
                     _webrtc.localRenderer,
+                    key: const ValueKey<String>('pip_self_view'),
                     mirror: _frontCamera,
                     objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                   ),
@@ -642,16 +650,39 @@ class _CallScreenState extends State<CallScreen> {
       );
     }
 
-    // 4. まだ相手が参加していない待機中
+    // 4. 相手の参加待ち
     return Padding(
       padding: const EdgeInsets.all(12),
-      child: _buildVideoTile(
-        name: widget.group.name,
-        subtitle: _status,
-        showVideo: _camOn && _webrtc.hasLocalVideo,
-        renderer: _webrtc.localRenderer,
-        mirror: _frontCamera,
-        highlight: _camOn,
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          _buildVideoTile(
+            tileKey: 'waiting_${_camOn && _webrtc.hasLocalVideo}',
+            name: '${widget.store.myName}（自分・待機中）',
+            subtitle: _status,
+            showVideo: _camOn && _webrtc.hasLocalVideo,
+            renderer: _webrtc.localRenderer,
+            mirror: _frontCamera,
+            highlight: false,
+          ),
+          Positioned(
+            top: 16,
+            left: 16,
+            right: 16,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '相手の参加を待っています（$_status）',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
