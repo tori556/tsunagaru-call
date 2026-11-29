@@ -69,7 +69,6 @@ class WebRtcCallService {
   String _myPeerId = '';
   String _myDisplayName = '自分';
   bool _isGroupCall = false;
-  bool _videoEnabled = false;
   bool _micEnabled = true;
   bool _speakerOn = false;
   bool _disposed = false;
@@ -142,7 +141,6 @@ class WebRtcCallService {
   }
 
   Future<void> setCameraEnabled(bool enabled) async {
-    _videoEnabled = enabled;
     if (_disposed) return;
     final vTracks = _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
     if (vTracks.isNotEmpty) {
@@ -220,7 +218,6 @@ class WebRtcCallService {
     _everHadRemotePeer = false;
     _callId = callId;
     _isGroupCall = isGroupCall;
-    _videoEnabled = video;
     _micEnabled = micOn;
     _speakerOn = speakerOn;
     _onStatus = onStatus;
