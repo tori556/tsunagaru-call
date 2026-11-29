@@ -433,7 +433,7 @@ class _CallScreenState extends State<CallScreen> {
     required String name,
     required String subtitle,
     required bool showVideo,
-    required RTCVideoRenderer renderer,
+    required rtc.RTCVideoRenderer renderer,
     required bool mirror,
     required bool highlight,
   }) {
@@ -451,10 +451,10 @@ class _CallScreenState extends State<CallScreen> {
         fit: StackFit.expand,
         children: <Widget>[
           if (showVideo)
-            RTCVideoView(
+            rtc.RTCVideoView(
               renderer,
               mirror: mirror,
-              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+              objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
             )
           else
             Center(
@@ -630,10 +630,10 @@ class _CallScreenState extends State<CallScreen> {
                     border: Border.all(color: Colors.white70, width: 1.5),
                   ),
                   clipBehavior: Clip.antiAlias,
-                  child: RTCVideoView(
+                  child: rtc.RTCVideoView(
                     _webrtc.localRenderer,
                     mirror: _frontCamera,
-                    objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                    objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                   ),
                 ),
               ),
