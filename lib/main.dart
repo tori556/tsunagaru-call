@@ -104,8 +104,13 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
           animation: _store,
           builder: (BuildContext ctx, _) {
             final call = _store.activeIncomingCall;
-            return Stack(
-              children: <Widget>[
+            final mq = MediaQuery.of(ctx);
+            return MediaQuery(
+              data: mq.copyWith(
+                textScaler: TextScaler.linear(_store.textScaleFactor),
+              ),
+              child: Stack(
+                children: <Widget>[
                 if (child != null) child,
                 if (call != null)
                   Positioned.fill(
@@ -137,6 +142,7 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
                     ),
                   ),
               ],
+              ),
             );
           },
         );

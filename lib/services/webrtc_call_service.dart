@@ -18,6 +18,7 @@ class WebRtcCallService {
   bool _answerCreated = false;
   bool _disposed = false;
   bool _remoteEndedNotified = false;
+  bool _speakerOn = false;
 
   Future<void> _flushPendingCandidates() async {
     if (_disposed || _pc == null || !_remoteDescSet) return;
@@ -41,9 +42,18 @@ class WebRtcCallService {
 
   Future<void> _activateCallAudio() async {
     if (_disposed) return;
-    await NativeCallBridge.setCallAudioMode(inCall: true, speakerOn: true);
+    await NativeCallBridge.setCallAudioMode(inCall: true, speakerOn: _speakerOn);
     try {
-      await Helper.setSpeakerphoneOn(true);
+      await Helper.setSpeakerphoneOn(_speakerOn);
+    } catch (_) {}
+  }
+
+  Future<void> setSpeakerphoneOn(bool enabled) async {
+    _speakerOn = enabled;
+    if (_disposed) return;
+    await NativeCallBridge.setCallAudioMode(inCall: true, speakerOn: enabled);
+    try {
+      await Helper.setSpeakerphoneOn(enabled);
     } catch (_) {}
   }
 
@@ -52,10 +62,12 @@ class WebRtcCallService {
     required bool isCaller,
     required bool video,
     required bool micOn,
+    bool speakerOn = false,
     required void Function(String status) onStatus,
     void Function()? onRemoteEnded,
   }) async {
     try {
+      _speakerOn = speakerOn;
       onStatus('マイク・音声接続を準備中...');
       await NativeCallBridge.stopRingtone();
       await _activateCallAudio();

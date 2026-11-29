@@ -11,6 +11,7 @@ import 'package:record/record.dart';
 import 'package:video_player/video_player.dart';
  
 import '../models.dart';
+import '../widgets/rich_stamp_widgets.dart';
 import '../services/core_services.dart';
 import '../store/app_store.dart';
 import 'lock_and_qr_screens.dart';
@@ -256,47 +257,264 @@ class _ChatScreenState extends State<ChatScreen> {
   }
  
   void _openStampPicker() {
+    int mode = 0; // 0:すべて 1:文字入り 2:文字なし 3:絵文字 4:アニメ 5:GIF
+    String selectedCategory = 'すべて';
+    String query = '';
     showModalBottomSheet<void>(
       context: context,
-      builder: (BuildContext bc) => SafeArea(
-        child: GridView.builder(
-          shrinkWrap: true,
-          padding: const EdgeInsets.all(14),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 4,
-            mainAxisSpacing: 8,
-            crossAxisSpacing: 8,
-          ),
-          itemCount: stampCatalog.length,
-          itemBuilder: (_, int i) {
-            final st = stampCatalog[i];
-            return InkWell(
-              onTap: () {
-                Navigator.of(bc).pop();
-                widget.store.sendMessage(
-                  widget.groupId,
-                  text: '${st.emoji} ${st.label}',
-                  kind: 'stamp',
-                  expireHoursOverride: _expireOverride,
-                  silent: _silentMode,
-                );
-              },
-              child: Card(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: <Widget>[
-                    Text(st.emoji, style: const TextStyle(fontSize: 28)),
-                    Text(
-                      st.label,
-                      style: const TextStyle(fontSize: 10),
-                      overflow: TextOverflow.ellipsis,
+      isScrollControlled: true,
+      builder: (BuildContext bc) => StatefulBuilder(
+        builder: (BuildContext sheetCtx, StateSetter setSheetState) {
+          final q = query.trim().toLowerCase();
+          final filtered = stampCatalog.where((StampItem st) {
+            if (mode == 1 && st.type != StampMediaType.stampText) return false;
+            if (mode == 2 && st.type != StampMediaType.stampNoText) return false;
+            if (mode == 3 && st.type != StampMediaType.emoji) return false;
+            if (mode == 4 && st.type != StampMediaType.animation) return false;
+            if (mode == 5 && st.type != StampMediaType.gif) return false;
+            if (selectedCategory != 'すべて' && st.category != selectedCategory) {
+              return false;
+            }
+            if (q.isNotEmpty) {
+              final hay = '${st.emoji} ${st.label} ${st.category}'.toLowerCase();
+              if (!hay.contains(q)) return false;
+            }
+            return true;
+          }).toList();
+
+          final bool compactOnly = mode == 2 || mode == 3;
+          final int cols = compactOnly ? 5 : 3;
+          final double aspect = compactOnly ? 1.0 : 0.92;
+
+          return SafeArea(
+            top: false,
+            child: SizedBox(
+              height: MediaQuery.of(sheetCtx).size.height * 0.78,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 8, 4),
+                    child: Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Text(
+                            'スタンプ・絵文字・アニメ・GIF（${filtered.length}件）',
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close),
+                          onPressed: () => Navigator.of(bc).pop(),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                    child: TextField(
+                      onChanged: (String v) => setSheetState(() => query = v),
+                      decoration: const InputDecoration(
+                        hintText: 'キーワード検索（例: おはよう、ありがとう、犬）',
+                        prefixIcon: Icon(Icons.search, size: 20),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      children: <Widget>[
+                        ChoiceChip(
+                          label: const Text('すべて(1500)'),
+                          selected: mode == 0,
+                          onSelected: (_) => setSheetState(() => mode = 0),
+                        ),
+                        const SizedBox(width: 6),
+                        ChoiceChip(
+                          label: const Text('文字入り(300)'),
+                          selected: mode == 1,
+                          onSelected: (_) => setSheetState(() => mode = 1),
+                        ),
+                        const SizedBox(width: 6),
+                        ChoiceChip(
+                          label: const Text('文字なし(300)'),
+                          selected: mode == 2,
+                          onSelected: (_) => setSheetState(() => mode = 2),
+                        ),
+                        const SizedBox(width: 6),
+                        ChoiceChip(
+                          label: const Text('絵文字(300)'),
+                          selected: mode == 3,
+                          onSelected: (_) => setSheetState(() => mode = 3),
+                        ),
+                        const SizedBox(width: 6),
+                        ChoiceChip(
+                          label: const Text('アニメ(300)'),
+                          selected: mode == 4,
+                          onSelected: (_) => setSheetState(() => mode = 4),
+                        ),
+                        const SizedBox(width: 6),
+                        ChoiceChip(
+                          label: const Text('GIF(300)'),
+                          selected: mode == 5,
+                          onSelected: (_) => setSheetState(() => mode = 5),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    height: 38,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      children: <Widget>[
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: FilterChip(
+                            label: const Text('すべて'),
+                            selected: selectedCategory == 'すべて',
+                            onSelected: (_) =>
+                                setSheetState(() => selectedCategory = 'すべて'),
+                          ),
+                        ),
+                        ...stampCategories.map(
+                          (String cat) => Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: FilterChip(
+                              label: Text(cat),
+                              selected: selectedCategory == cat,
+                              onSelected: (_) =>
+                                  setSheetState(() => selectedCategory = cat),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: GridView.builder(
+                      padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: cols,
+                        mainAxisSpacing: 8,
+                        crossAxisSpacing: 8,
+                        childAspectRatio: aspect,
+                      ),
+                      itemCount: filtered.length,
+                      itemBuilder: (_, int i) {
+                        final st = filtered[i];
+                        final accent = Color(st.colorValue);
+                        final bool isAnim = st.type == StampMediaType.animation;
+                        final bool isGif = st.type == StampMediaType.gif;
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            Navigator.of(bc).pop();
+                            widget.store.sendMessage(
+                              widget.groupId,
+                              text: st.messageText,
+                              kind: 'stamp',
+                              expireHoursOverride: _expireOverride,
+                              silent: _silentMode,
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isGif
+                                  ? accent.withAlpha(24)
+                                  : (isAnim ? accent.withAlpha(14) : Colors.white),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: accent.withAlpha(isGif || isAnim ? 120 : 70),
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: <Widget>[
+                                if (isGif || isAnim)
+                                  Align(
+                                    alignment: Alignment.topRight,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: isGif
+                                            ? const Color(0xFFD93025)
+                                            : accent,
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                        isGif ? 'GIF' : 'アニメ',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 8,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                if (isGif && st.frames.length >= 2)
+                                  Text(
+                                    '${st.frames.first}${st.frames.last}',
+                                    style: const TextStyle(
+                                      fontSize: 22,
+                                      height: 1.1,
+                                    ),
+                                  )
+                                else
+                                  Text(
+                                    st.emoji,
+                                    style: TextStyle(
+                                      fontSize: st.hasText ? 26 : 32,
+                                      height: 1.1,
+                                    ),
+                                  ),
+                                if (st.hasText) ...<Widget>[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    st.label,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: accent,
+                                      height: 1.15,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
               ),
-            );
-          },
-        ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -953,10 +1171,7 @@ class _ChatScreenState extends State<ChatScreen> {
       return Text(m.text, style: const TextStyle(fontStyle: FontStyle.italic));
     }
     if (m.kind == 'stamp') {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Text(m.text, style: const TextStyle(fontSize: 24)),
-      );
+      return RichStampBubble(text: m.text);
     }
     if (m.kind == 'voice' && m.media != null) {
       final playing = _playingMessageId == m.id;

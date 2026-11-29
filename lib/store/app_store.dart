@@ -22,6 +22,11 @@ class AppStore extends ChangeNotifier {
   String myInviteId = '';
   bool warnOnNonWifi = true;
   int defaultExpireHours = 0;
+  static const List<String> textScaleLabels = <String>['極小', '小', '標準', '大', '特大'];
+  static const List<double> textScaleFactors = <double>[0.85, 0.92, 1.0, 1.15, 1.32];
+  int textScaleLevel = 2;
+  double get textScaleFactor => textScaleFactors[textScaleLevel.clamp(0, 4)];
+  String get textScaleLabel => textScaleLabels[textScaleLevel.clamp(0, 4)];
   bool showOnlineStatus = true;
   bool isAppInForeground = true;
   String? activeGroupId;
@@ -257,6 +262,7 @@ class AppStore extends ChangeNotifier {
         myInviteId = (d['myInviteId'] as String?) ?? '';
         warnOnNonWifi = (d['warnOnNonWifi'] as bool?) ?? true;
         defaultExpireHours = (d['defaultExpireHours'] as int?) ?? 0;
+        textScaleLevel = ((d['textScaleLevel'] as num?)?.toInt() ?? 2).clamp(0, 4);
         showOnlineStatus = (d['showOnlineStatus'] as bool?) ?? true;
         showLastSeen = (d['showLastSeen'] as bool?) ?? true;
         shareTypingStatus = (d['shareTypingStatus'] as bool?) ?? true;
@@ -320,6 +326,7 @@ class AppStore extends ChangeNotifier {
           'myInviteId': myInviteId,
           'warnOnNonWifi': warnOnNonWifi,
           'defaultExpireHours': defaultExpireHours,
+          'textScaleLevel': textScaleLevel,
           'showOnlineStatus': showOnlineStatus,
           'showLastSeen': showLastSeen,
           'shareTypingStatus': shareTypingStatus,

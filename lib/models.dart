@@ -1,3 +1,5 @@
+export 'stamp_catalog.dart';
+
 typedef JsonMap = Map<String, dynamic>;
  
 const String appBuildNumberStr = String.fromEnvironment(
@@ -19,23 +21,6 @@ const List<String> ringtoneOptions = <String>[
  
 const List<int> expireChoices = <int>[0, 1, 3, 12, 24];
 const List<String> reactionEmojis = <String>['👍', '❤️', '😂', '🙏', '👀'];
- 
-class StampItem {
-  const StampItem(this.emoji, this.label);
-  final String emoji;
-  final String label;
-}
- 
-const List<StampItem> stampCatalog = <StampItem>[
-  StampItem('👌', 'りょうかい！'),
-  StampItem('🙏', 'ありがとう！'),
-  StampItem('🏠', 'いま帰るよ'),
-  StampItem('📞', 'あとで電話するね'),
-  StampItem('🍱', 'ごはんできたよ'),
-  StampItem('🚗', 'もうすぐ着くよ'),
-  StampItem('☀️', 'おはよう！'),
-  StampItem('🌙', 'おやすみ'),
-];
  
 String initialLetter(String text) {
   final trimmed = text.trim();

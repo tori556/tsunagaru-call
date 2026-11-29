@@ -139,6 +139,7 @@ class _CallScreenState extends State<CallScreen> {
   lk.Room? _room;
   final WebRtcCallService _webrtc = WebRtcCallService();
   bool _micOn = true;
+  bool _speakerOn = false;
   late bool _camOn;
   late bool _noiseCancel;
   bool _connecting = false;
@@ -184,6 +185,7 @@ class _CallScreenState extends State<CallScreen> {
         isCaller: widget.callId == null,
         video: _camOn,
         micOn: _micOn,
+        speakerOn: _speakerOn,
         onStatus: (String s) {
           if (mounted) setState(() => _status = s);
         },
@@ -249,6 +251,11 @@ class _CallScreenState extends State<CallScreen> {
       ErrorGuard.record('マイク切替エラー: $e', s);
     }
   }
+
+  Future<void> _toggleSpeaker() async {
+    setState(() => _speakerOn = !_speakerOn);
+    await _webrtc.setSpeakerphoneOn(_speakerOn);
+  }
  
   Future<void> _toggleCam() async {
     if (!_camOn) {
@@ -278,7 +285,9 @@ class _CallScreenState extends State<CallScreen> {
             left: 16,
             right: 16,
             top: 16,
-            bottom: MediaQuery.of(bc).viewInsets.bottom + 16,
+            bottom: MediaQuery.of(bc).viewInsets.bottom > 0
+                ? MediaQuery.of(bc).viewInsets.bottom + 24
+                : MediaQuery.of(bc).viewPadding.bottom + 96,
           ),
           child: AnimatedBuilder(
             animation: widget.store,
@@ -354,6 +363,11 @@ class _CallScreenState extends State<CallScreen> {
                           decoration: const InputDecoration(
                             hintText: '通話中にメッセージ送信',
                             isDense: true,
+                            border: OutlineInputBorder(),
+                            contentPadding: EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
                           ),
                         ),
                       ),
@@ -516,6 +530,14 @@ class _CallScreenState extends State<CallScreen> {
                     onPressed: _toggleMic,
                     icon: Icon(_micOn ? Icons.mic : Icons.mic_off),
                     tooltip: 'マイク切替',
+                  ),
+                  IconButton.filled(
+                    style: IconButton.styleFrom(
+                      backgroundColor: _speakerOn ? const Color(0xFF1B8A5A) : null,
+                    ),
+                    onPressed: _toggleSpeaker,
+                    icon: Icon(_speakerOn ? Icons.volume_up : Icons.hearing),
+                    tooltip: _speakerOn ? 'スピーカーON（受話口へ切替）' : '受話口（スピーカーONへ切替）',
                   ),
                   IconButton.filled(
                     onPressed: _toggleCam,

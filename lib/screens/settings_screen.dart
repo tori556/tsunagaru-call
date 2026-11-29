@@ -92,6 +92,43 @@ class _SettingsTabState extends State<SettingsTab> {
         ),
         const SizedBox(height: 12),
  
+        const Text('表示文字の大きさ（5段階）',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: List<Widget>.generate(
+                    AppStore.textScaleLabels.length,
+                    (int idx) => ChoiceChip(
+                      label: Text(AppStore.textScaleLabels[idx]),
+                      selected: s.textScaleLevel == idx,
+                      onSelected: (_) {
+                        setState(() {
+                          s.textScaleLevel = idx;
+                        });
+                        s.save();
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '現在: ${s.textScaleLabel}（プレビュー: こんにちは！見やすい大きさを選べます）',
+                  style: const TextStyle(color: Colors.black54),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+
         const Text('メッセージ自動消去の既定設定',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
         const SizedBox(height: 6),
