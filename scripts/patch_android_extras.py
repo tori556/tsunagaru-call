@@ -39,7 +39,7 @@ class CallKeepAliveService : Service() {{
                     "着信待機サービス",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {{
-                    description = "画面消灯中も着信を受け取るための待機通知"
+                    description = "画面消灯中・アプリ外でも着信を受け取るための待機通知"
                     setSound(null, null)
                     enableVibration(false)
                 }}
@@ -85,111 +85,51 @@ class CallKeepAliveService : Service() {{
 """
         (kt.parent / "CallKeepAliveService.kt").write_text(keep_alive_kt, encoding="utf-8")
 
-        main_kt = f"""package {pkg_name}
+        audio_helper_kt = f"""package {pkg_name}
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Person
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import io.flutter.embedding.android.FlutterFragmentActivity
-import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.MethodChannel
 
-class MainActivity : FlutterFragmentActivity() {{
-    private val channelName = "jp.tsunagarucall.tsunagaru_call/call_native"
+object CallAudioHelper {{
+    private const val INCOMING_CHANNEL_ID = "tsunagaru_incoming_call_v3"
+    private const val INCOMING_NOTIF_ID = 41092
+
     private var activeRingtone: Ringtone? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var ringLoopRunnable: Runnable? = null
 
-    override fun onCreate(savedInstanceState: Bundle?) {{
-        super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {{
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-        }}
-    }}
-
-    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
-        super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-            .setMethodCallHandler {{ call, result ->
-                when (call.method) {{
-                    "startKeepAlive" -> {{
-                        startKeepAliveService()
-                        result.success(null)
-                    }}
-                    "stopKeepAlive" -> {{
-                        stopKeepAliveService()
-                        result.success(null)
-                    }}
-                    "startRingtone" -> {{
-                        startRingtoneAndWake()
-                        result.success(null)
-                    }}
-                    "stopRingtone" -> {{
-                        stopRingtone()
-                        result.success(null)
-                    }}
-                    "setCallAudioMode" -> {{
-                        val inCall = call.argument<Boolean>("inCall") ?: false
-                        val speakerOn = call.argument<Boolean>("speakerOn") ?: true
-                        setCallAudioMode(inCall, speakerOn)
-                        result.success(null)
-                    }}
-                    else -> result.notImplemented()
-                }}
-            }}
-    }}
-
-    private fun startKeepAliveService() {{
-        try {{
-            val intent = Intent(this, CallKeepAliveService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                startForegroundService(intent)
-            }} else {{
-                startService(intent)
-            }}
-        }} catch (_: Throwable) {{
-        }}
-    }}
-
-    private fun stopKeepAliveService() {{
-        try {{
-            stopService(Intent(this, CallKeepAliveService::class.java))
-        }} catch (_: Throwable) {{
-        }}
-    }}
-
-    private fun getVibrator(): Vibrator? {{
+    private fun getVibrator(context: Context): Vibrator? {{
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {{
-            val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
             vm?.defaultVibrator
         }} else {{
             @Suppress("DEPRECATION")
-            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }}
     }}
 
-    private fun startRingtoneAndWake() {{
-        stopRingtone()
+    fun startRingtoneAndWake(context: Context) {{
+        stopRingtone(context)
+        val appCtx = context.applicationContext
         try {{
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {{
-                setShowWhenLocked(true)
-                setTurnScreenOn(true)
-            }}
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
             if (pm != null) {{
                 @Suppress("DEPRECATION")
                 val wl = pm.newWakeLock(
@@ -197,7 +137,7 @@ class MainActivity : FlutterFragmentActivity() {{
                     "tsunagaru:incoming_call_wake"
                 )
                 wl.setReferenceCounted(false)
-                wl.acquire(15_000L)
+                wl.acquire(25_000L)
                 screenWakeLock = wl
             }}
         }} catch (_: Throwable) {{
@@ -206,7 +146,7 @@ class MainActivity : FlutterFragmentActivity() {{
         try {{
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            val rt = RingtoneManager.getRingtone(applicationContext, uri)
+            val rt = RingtoneManager.getRingtone(appCtx, uri)
             if (rt != null) {{
                 rt.audioAttributes = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
@@ -236,7 +176,7 @@ class MainActivity : FlutterFragmentActivity() {{
         }}
 
         try {{
-            val vib = getVibrator()
+            val vib = getVibrator(appCtx)
             if (vib != null && vib.hasVibrator()) {{
                 val timings = longArrayOf(0L, 600L, 600L, 600L, 1200L)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
@@ -250,7 +190,7 @@ class MainActivity : FlutterFragmentActivity() {{
         }}
     }}
 
-    private fun stopRingtone() {{
+    fun stopRingtone(context: Context) {{
         ringLoopRunnable?.let {{ mainHandler.removeCallbacks(it) }}
         ringLoopRunnable = null
         try {{
@@ -259,7 +199,7 @@ class MainActivity : FlutterFragmentActivity() {{
         }}
         activeRingtone = null
         try {{
-            getVibrator()?.cancel()
+            getVibrator(context.applicationContext)?.cancel()
         }} catch (_: Throwable) {{
         }}
         try {{
@@ -269,11 +209,461 @@ class MainActivity : FlutterFragmentActivity() {{
         screenWakeLock = null
     }}
 
+    fun showIncomingCallPopup(
+        context: Context,
+        callId: String,
+        groupId: String,
+        groupName: String,
+        callerName: String,
+        isVideo: Boolean,
+        ringtone: String
+    ) {{
+        val appCtx = context.applicationContext
+        startRingtoneAndWake(appCtx)
+
+        try {{
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                val ch = NotificationChannel(
+                    INCOMING_CHANNEL_ID,
+                    "着信ポップアップ",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {{
+                    description = "画面消灯中や他アプリ使用中でも着信を表示するチャンネル"
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    enableVibration(true)
+                    setSound(null, null)
+                }}
+                nm.createNotificationChannel(ch)
+            }}
+
+            val safeCaller = if (callerName.isBlank()) "着信" else callerName
+            val callTypeLabel = if (isVideo) "ビデオ通話の着信" else "音声通話の着信"
+
+            fun buildMainIntent(actionName: String): Intent {{
+                return Intent(appCtx, MainActivity::class.java).apply {{
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    )
+                    putExtra("incoming_call_action", actionName)
+                    putExtra("call_id", callId)
+                    putExtra("group_id", groupId)
+                    putExtra("group_name", groupName)
+                    putExtra("caller_name", safeCaller)
+                    putExtra("is_video", isVideo)
+                    putExtra("ringtone", ringtone)
+                }}
+            }}
+
+            val fullScreenPi = PendingIntent.getActivity(
+                appCtx,
+                1001,
+                buildMainIntent("show"),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val acceptPi = PendingIntent.getActivity(
+                appCtx,
+                1002,
+                buildMainIntent("accept"),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val declineIntent = Intent(appCtx, IncomingCallActionReceiver::class.java).apply {{
+                putExtra("incoming_call_action", "reject")
+                putExtra("call_id", callId)
+            }}
+            val declinePi = PendingIntent.getBroadcast(
+                appCtx,
+                1003,
+                declineIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                Notification.Builder(appCtx, INCOMING_CHANNEL_ID)
+            }} else {{
+                @Suppress("DEPRECATION")
+                Notification.Builder(appCtx)
+            }}
+
+            builder
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setContentTitle(safeCaller)
+                .setContentText("$callTypeLabel（$groupName）")
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setContentIntent(fullScreenPi)
+                .setFullScreenIntent(fullScreenPi, true)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {{
+                val callerPerson = Person.Builder()
+                    .setName(safeCaller)
+                    .setImportant(true)
+                    .build()
+                builder.setStyle(
+                    Notification.CallStyle.forIncomingCall(callerPerson, declinePi, acceptPi)
+                )
+            }} else {{
+                val acceptAction = Notification.Action.Builder(
+                    Icon.createWithResource(appCtx, android.R.drawable.sym_action_call),
+                    "応答",
+                    acceptPi
+                ).build()
+                val declineAction = Notification.Action.Builder(
+                    Icon.createWithResource(appCtx, android.R.drawable.ic_menu_close_clear_cancel),
+                    "拒否",
+                    declinePi
+                ).build()
+                builder.addAction(declineAction)
+                builder.addAction(acceptAction)
+            }}
+
+            val notif = builder.build()
+            notif.flags = notif.flags or Notification.FLAG_INSISTENT
+            nm.notify(INCOMING_NOTIF_ID, notif)
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
+    fun dismissIncomingCallPopup(context: Context) {{
+        stopRingtone(context)
+        try {{
+            val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(INCOMING_NOTIF_ID)
+        }} catch (_: Throwable) {{
+        }}
+    }}
+}}
+"""
+        (kt.parent / "CallAudioHelper.kt").write_text(audio_helper_kt, encoding="utf-8")
+
+        receiver_kt = f"""package {pkg_name}
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+
+class IncomingCallActionReceiver : BroadcastReceiver() {{
+    override fun onReceive(context: Context, intent: Intent?) {{
+        val action = intent?.getStringExtra("incoming_call_action") ?: return
+        val callId = intent.getStringExtra("call_id") ?: ""
+        CallAudioHelper.dismissIncomingCallPopup(context)
+        if (action == "reject") {{
+            MainActivity.dispatchCallAction(
+                mapOf(
+                    "action" to "reject",
+                    "callId" to callId
+                )
+            )
+        }}
+    }}
+}}
+"""
+        (kt.parent / "IncomingCallActionReceiver.kt").write_text(receiver_kt, encoding="utf-8")
+
+        fcm_service_kt = f"""package {pkg_name}
+
+import com.google.firebase.messaging.RemoteMessage
+import io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingService
+import kotlin.math.abs
+
+class TsunagaruFcmService : FlutterFirebaseMessagingService() {{
+    override fun onMessageReceived(remoteMessage: RemoteMessage) {{
+        val data = remoteMessage.data
+        val type = data["type"] ?: ""
+        if (type == "incoming_call") {{
+            val sentMs = data["sentAtEpochMs"]?.toLongOrNull() ?: System.currentTimeMillis()
+            if (abs(System.currentTimeMillis() - sentMs) <= 120_000L) {{
+                CallAudioHelper.showIncomingCallPopup(
+                    context = applicationContext,
+                    callId = data["callId"] ?: "",
+                    groupId = data["groupId"] ?: "family",
+                    groupName = data["groupName"] ?: "着信",
+                    callerName = data["callerName"] ?: "相手",
+                    isVideo = (data["isVideo"] ?: "false") == "true",
+                    ringtone = data["ringtone"] ?: "家族ベル"
+                )
+            }}
+            return
+        }} else if (type == "cancel_call") {{
+            CallAudioHelper.dismissIncomingCallPopup(applicationContext)
+            return
+        }}
+        super.onMessageReceived(remoteMessage)
+    }}
+}}
+"""
+        (kt.parent / "TsunagaruFcmService.kt").write_text(fcm_service_kt, encoding="utf-8")
+
+        main_kt = f"""package {pkg_name}
+
+import android.app.KeyguardManager
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.view.WindowManager
+import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterFragmentActivity() {{
+    companion object {{
+        private var activeChannel: MethodChannel? = null
+        private var pendingAction: Map<String, Any>? = null
+        private val staticHandler = Handler(Looper.getMainLooper())
+
+        fun dispatchCallAction(payload: Map<String, Any>) {{
+            staticHandler.post {{
+                val ch = activeChannel
+                if (ch != null) {{
+                    try {{
+                        ch.invokeMethod("onCallAction", payload)
+                        return@post
+                    }} catch (_: Throwable) {{
+                    }}
+                }}
+                pendingAction = payload
+            }}
+        }}
+    }}
+
+    private val channelName = "jp.tsunagarucall.tsunagaru_call/call_native"
+    private var localChannel: MethodChannel? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {{
+        super.onCreate(savedInstanceState)
+        enableLockScreenWake()
+        handleCallIntent(intent)
+    }}
+
+    override fun onNewIntent(intent: Intent) {{
+        super.onNewIntent(intent)
+        setIntent(intent)
+        enableLockScreenWake()
+        handleCallIntent(intent)
+    }}
+
+    private fun enableLockScreenWake() {{
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {{
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }} else {{
+            @Suppress("DEPRECATION")
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            )
+        }}
+    }}
+
+    private fun handleCallIntent(intent: Intent?) {{
+        val action = intent?.getStringExtra("incoming_call_action") ?: return
+        if (action.isEmpty()) return
+        val callId = intent.getStringExtra("call_id") ?: ""
+        val groupId = intent.getStringExtra("group_id") ?: "family"
+        val groupName = intent.getStringExtra("group_name") ?: "着信"
+        val callerName = intent.getStringExtra("caller_name") ?: "相手"
+        val isVideo = intent.getBooleanExtra("is_video", false)
+        val ringtone = intent.getStringExtra("ringtone") ?: "家族ベル"
+        intent.removeExtra("incoming_call_action")
+
+        if (action == "accept") {{
+            CallAudioHelper.dismissIncomingCallPopup(this)
+            try {{
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km != null && km.isKeyguardLocked) {{
+                    km.requestDismissKeyguard(this, null)
+                }}
+            }} catch (_: Throwable) {{
+            }}
+            dispatchCallAction(
+                mapOf(
+                    "action" to "accept",
+                    "callId" to callId,
+                    "groupId" to groupId,
+                    "groupName" to groupName,
+                    "callerName" to callerName,
+                    "isVideo" to isVideo,
+                    "ringtone" to ringtone
+                )
+            )
+        }} else if (action == "show") {{
+            dispatchCallAction(
+                mapOf(
+                    "action" to "show",
+                    "callId" to callId,
+                    "groupId" to groupId,
+                    "groupName" to groupName,
+                    "callerName" to callerName,
+                    "isVideo" to isVideo,
+                    "ringtone" to ringtone
+                )
+            )
+        }} else if (action == "reject") {{
+            CallAudioHelper.dismissIncomingCallPopup(this)
+            dispatchCallAction(mapOf("action" to "reject", "callId" to callId))
+        }}
+    }}
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+        super.configureFlutterEngine(flutterEngine)
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        localChannel = channel
+        activeChannel = channel
+        channel.setMethodCallHandler {{ call, result ->
+            when (call.method) {{
+                "startKeepAlive" -> {{
+                    startKeepAliveService()
+                    result.success(null)
+                }}
+                "stopKeepAlive" -> {{
+                    stopKeepAliveService()
+                    result.success(null)
+                }}
+                "startRingtone" -> {{
+                    CallAudioHelper.startRingtoneAndWake(this)
+                    result.success(null)
+                }}
+                "stopRingtone" -> {{
+                    CallAudioHelper.stopRingtone(this)
+                    result.success(null)
+                }}
+                "showIncomingCallPopup" -> {{
+                    val callId = call.argument<String>("callId") ?: ""
+                    val groupId = call.argument<String>("groupId") ?: "family"
+                    val groupName = call.argument<String>("groupName") ?: "着信"
+                    val callerName = call.argument<String>("callerName") ?: "相手"
+                    val isVideo = call.argument<Boolean>("isVideo") ?: false
+                    val ringtone = call.argument<String>("ringtone") ?: "家族ベル"
+                    CallAudioHelper.showIncomingCallPopup(
+                        this,
+                        callId,
+                        groupId,
+                        groupName,
+                        callerName,
+                        isVideo,
+                        ringtone
+                    )
+                    result.success(null)
+                }}
+                "dismissIncomingCallPopup" -> {{
+                    CallAudioHelper.dismissIncomingCallPopup(this)
+                    result.success(null)
+                }}
+                "consumePendingCallAction" -> {{
+                    val p = pendingAction
+                    pendingAction = null
+                    result.success(p)
+                }}
+                "getCallReadyStatus" -> {{
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    val ignoringBattery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {{
+                        pm.isIgnoringBatteryOptimizations(packageName)
+                    }} else {{
+                        true
+                    }}
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    val canFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && nm != null) {{
+                        nm.canUseFullScreenIntent()
+                    }} else {{
+                        true
+                    }}
+                    result.success(
+                        mapOf(
+                            "ignoringBattery" to ignoringBattery,
+                            "canFullScreen" to canFullScreen
+                        )
+                    )
+                }}
+                "openBatterySettings" -> {{
+                    try {{
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }} catch (_: Throwable) {{
+                        try {{
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {{
+                                    data = Uri.parse("package:$packageName")
+                                }}
+                            )
+                        }} catch (_: Throwable) {{
+                        }}
+                    }}
+                    result.success(null)
+                }}
+                "openFullScreenSettings" -> {{
+                    try {{
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {{
+                            startActivity(
+                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {{
+                                    data = Uri.parse("package:$packageName")
+                                }}
+                            )
+                        }} else {{
+                            startActivity(
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {{
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                }}
+                            )
+                        }}
+                    }} catch (_: Throwable) {{
+                        try {{
+                            startActivity(
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {{
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                }}
+                            )
+                        }} catch (_: Throwable) {{
+                        }}
+                    }}
+                    result.success(null)
+                }}
+                "setCallAudioMode" -> {{
+                    val inCall = call.argument<Boolean>("inCall") ?: false
+                    val speakerOn = call.argument<Boolean>("speakerOn") ?: false
+                    setCallAudioMode(inCall, speakerOn)
+                    result.success(null)
+                }}
+                else -> result.notImplemented()
+            }}
+        }}
+    }}
+
+    private fun startKeepAliveService() {{
+        try {{
+            val intent = Intent(this, CallKeepAliveService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                startForegroundService(intent)
+            }} else {{
+                startService(intent)
+            }}
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
+    private fun stopKeepAliveService() {{
+        try {{
+            stopService(Intent(this, CallKeepAliveService::class.java))
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
     private fun setCallAudioMode(inCall: Boolean, speakerOn: Boolean) {{
         try {{
             val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (inCall) {{
-                stopRingtone()
+                CallAudioHelper.dismissIncomingCallPopup(this)
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {{
                     val targetType = if (speakerOn) {{
@@ -303,13 +693,15 @@ class MainActivity : FlutterFragmentActivity() {{
     }}
 
     override fun onDestroy() {{
-        stopRingtone()
+        if (activeChannel === localChannel) {{
+            activeChannel = null
+        }}
         super.onDestroy()
     }}
 }}
 """
         kt.write_text(main_kt, encoding="utf-8")
-        print(f"[patch] Installed native MainActivity.kt and CallKeepAliveService.kt ({pkg_name})")
+        print(f"[patch] Installed native call popup, audio & FCM service ({pkg_name})")
 
     for jv in src_main.rglob("MainActivity.java"):
         txt = jv.read_text(encoding="utf-8", errors="ignore")
@@ -448,7 +840,13 @@ if manifest.exists():
     if "CallKeepAliveService" not in mtxt and "</application>" in mtxt:
         mtxt = mtxt.replace(
             "</application>",
-            '        <service\n            android:name=".CallKeepAliveService"\n            android:exported="false"\n            android:foregroundServiceType="remoteMessaging" />\n    </application>',
+            '        <service\n            android:name=".CallKeepAliveService"\n            android:exported="false"\n            android:stopWithTask="false"\n            android:foregroundServiceType="remoteMessaging" />\n        <receiver\n            android:name=".IncomingCallActionReceiver"\n            android:exported="false" />\n    </application>',
+            1,
+        )
+    if "TsunagaruFcmService" not in mtxt and "</application>" in mtxt:
+        mtxt = mtxt.replace(
+            "</application>",
+            '        <service\n            android:name=".TsunagaruFcmService"\n            android:exported="false">\n            <intent-filter android:priority="1000">\n                <action android:name="com.google.firebase.MESSAGING_EVENT" />\n            </intent-filter>\n        </service>\n    </application>',
             1,
         )
 

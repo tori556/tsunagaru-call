@@ -10,6 +10,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:http/http.dart' as http;
  
 import '../models.dart';
 import 'core_services.dart';
@@ -52,6 +53,10 @@ class CloudSyncService {
   bool isReady = false;
   String? uid;
   String? fcmToken;
+  String pushServerUrl = '';
+  String pushServerSecret = '';
+  final Map<String, List<String>> _callTargetTokens =
+      <String, List<String>__{};
   String statusLabel = 'ローカルモード（google-services.json 未設定）';
  
   final Set<String> _handledCallIds = <String>{};
@@ -78,6 +83,19 @@ class CloudSyncService {
       final fcm = FirebaseMessaging.instance;
       await fcm.requestPermission(alert: true, badge: true, sound: true);
       fcmToken = await fcm.getToken();
+      fcm.onTokenRefresh.listen((String newToken) {
+        fcmToken = newToken;
+        if (uid != null && newToken.isNotEmpty) {
+          unawaited(
+            FirebaseFirestore.instance.collection('users').doc(uid).set(
+              <String, dynamic>{
+                'fcmTokens': FieldValue.arrayUnion(<String>[newToken]),
+              },
+              SetOptions(merge: true),
+            ),
+          );
+        }
+      });
  
       FirebaseMessaging.onMessage.listen(_handleRemoteMessage);
       FirebaseMessaging.onMessageOpenedApp.listen(_handleRemoteMessage);
@@ -394,11 +412,7 @@ class CloudSyncService {
     try {
       final fs = FirebaseFirestore.instance;
       if (msg.scheduledFor != null) {
-        await fs.collection('scheduledMessages').doc(msg.id).set(<String, dynamic>{
-          'groupId': groupId,
-          'sendAt': Timestamp.fromDate(msg.scheduledFor!),
-          'payload': msg.toJson()..['senderId'] = uid,
-        });
+        return;
       } else {
         final data = msg.toJson()..['senderId'] = msg.senderId ?? uid;
         data['createdAt'] = Timestamp.fromDate(msg.createdAt);
@@ -458,6 +472,14 @@ class CloudSyncService {
         'createdAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
       unawaited(syncGroupToCloud(group));
+      unawaited(
+        _sendCallPush(
+          callId: callId,
+          group: group,
+          callerName: callerName,
+          isVideo: isVideo,
+        ),
+      );
     } catch (e, s) {
       ErrorGuard.record('着信シグナル送信エラー: $e', s);
     }
@@ -544,6 +566,129 @@ class CloudSyncService {
     });
   }
 
+
+  Future<void> _postToPushServer(Map<String, dynamic> body) async {
+    final url = pushServerUrl.trim();
+    if (url.isEmpty || !url.startsWith('https://')) return;
+    try {
+      await http
+          .post(
+            Uri.parse(url),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (e, s) {
+      ErrorGuard.record('プッシュ送信サーバー連携エラー: $e', s);
+    }
+  }
+
+  Future<List<String>> _collectTargetFcmTokens(ChatGroup group) async {
+    final fs = FirebaseFirestore.instance;
+    final uidSet = <String>{...group.memberUids};
+    try {
+      final gSnap = await fs.collection('groups').doc(group.id).get();
+      final gData = gSnap.data();
+      if (gData != null && gData['memberIds'] is List) {
+        for (final item in gData['memberIds'] as List) {
+          final idStr = item.toString().trim();
+          if (idStr.isNotEmpty) uidSet.add(idStr);
+        }
+      }
+    } catch (_) {}
+    if (uid != null) uidSet.remove(uid);
+
+    final tokens = <String>{};
+    for (final targetUid in uidSet) {
+      if (targetUid.isEmpty) continue;
+      try {
+        final uSnap = await fs.collection('users').doc(targetUid).get();
+        final uData = uSnap.data();
+        if (uData == null) continue;
+        if (uData['fcmTokens'] is List) {
+          for (final t in uData['fcmTokens'] as List) {
+            final ts = t.toString().trim();
+            if (ts.isNotEmpty) tokens.add(ts);
+          }
+        }
+      } catch (_) {}
+    }
+    return tokens.toList();
+  }
+
+  Future<void> _sendCallPush({
+    required String callId,
+    required ChatGroup group,
+    required String callerName,
+    required bool isVideo,
+  }) async {
+    final url = pushServerUrl.trim();
+    if (url.isEmpty || !isReady) return;
+    final tokens = await _collectTargetFcmTokens(group);
+    if (tokens.isEmpty) return;
+    _callTargetTokens[callId] = tokens;
+    await _postToPushServer(<String, dynamic>{
+      'secret': pushServerSecret.trim(),
+      'type': 'incoming_call',
+      'tokens': tokens,
+      'data': <String, String>{
+        'type': 'incoming_call',
+        'callId': callId,
+        'groupId': group.id,
+        'groupName': group.name,
+        'callerName': callerName,
+        'isVideo': isVideo ? 'true' : 'false',
+        'ringtone': group.ringtone,
+        'sentAtEpochMs': DateTime.now().millisecondsSinceEpoch.toString(),
+      },
+    });
+  }
+
+  Future<String> sendTestPushToSelf({required String callerName}) async {
+    final url = pushServerUrl.trim();
+    if (url.isEmpty || !url.startsWith('https://')) {
+      return 'https:// で始まるプッシュ送信サーバー URL を入力してください';
+    }
+    final tok = fcmToken ?? await FirebaseMessaging.instance.getToken();
+    if (tok == null || tok.isEmpty) {
+      return 'FCM トークンが未取得です。アプリを再起動して確認してください';
+    }
+    try {
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'secret': pushServerSecret.trim(),
+              'type': 'incoming_call',
+              'tokens': <String>[tok],
+              'data': <String, String>{
+                'type': 'incoming_call',
+                'callId': 'push_test_${DateTime.now().millisecondsSinceEpoch}',
+                'groupId': 'family',
+                'groupName': 'プッシュ連携テスト',
+                'callerName': callerName.isEmpty ? 'テスト発信' : callerName,
+                'isVideo': 'false',
+                'ringtone': '家族ベル',
+                'sentAtEpochMs':
+                    DateTime.now().millisecondsSinceEpoch.toString(),
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        return 'プッシュ送信サーバーへ送信しました（HTTP ${res.statusCode}）';
+      }
+      return 'サーバーエラー（HTTP ${res.statusCode}）: ${res.body}';
+    } catch (e) {
+      return '送信に失敗しました: $e';
+    }
+  }
+
   Future<void> updateCallStatus(String callId, String status) async {
     if (!isReady) return;
     try {
@@ -551,6 +696,22 @@ class CloudSyncService {
           .collection('calls')
           .doc(callId)
           .set(<String, dynamic>{'status': status}, SetOptions(merge: true));
+      if (status == 'ended' || status == 'rejected') {
+        final tokens = _callTargetTokens.remove(callId);
+        if (tokens != null && tokens.isNotEmpty) {
+          unawaited(
+            _postToPushServer(<String, dynamic>{
+              'secret': pushServerSecret.trim(),
+              'type': 'cancel_call',
+              'tokens': tokens,
+              'data': <String, String>{
+                'type': 'cancel_call',
+                'callId': callId,
+              },
+            }),
+          );
+        }
+      }
     } catch (e, s) {
       ErrorGuard.record('通話ステータス更新エラー: $e', s);
     }

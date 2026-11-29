@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
  
 import '../models.dart';
 import '../services/core_services.dart';
+import '../services/native_call_bridge.dart';
 import '../store/app_store.dart';
 import 'lock_and_qr_screens.dart';
  
@@ -17,6 +19,11 @@ class _SettingsTabState extends State<SettingsTab> {
   late TextEditingController _nameCtrl;
   late TextEditingController _urlCtrl;
   late TextEditingController _tokenCtrl;
+  late TextEditingController _pushUrlCtrl;
+  late TextEditingController _pushSecretCtrl;
+  bool _testingPush = false;
+  bool _ignoringBattery = false;
+  bool _canFullScreen = true;
  
   @override
   void initState() {
@@ -24,13 +31,27 @@ class _SettingsTabState extends State<SettingsTab> {
     _nameCtrl = TextEditingController(text: widget.store.myName);
     _urlCtrl = TextEditingController(text: widget.store.liveKitUrl);
     _tokenCtrl = TextEditingController(text: widget.store.liveKitToken);
+    _pushUrlCtrl = TextEditingController(text: widget.store.pushServerUrl);
+    _pushSecretCtrl = TextEditingController(text: widget.store.pushServerSecret);
+    unawaited(_refreshCallReadyStatus());
   }
  
+  Future<void> _refreshCallReadyStatus() async {
+    final st = await NativeCallBridge.getCallReadyStatus();
+    if (!mounted) return;
+    setState(() {
+      _ignoringBattery = st['ignoringBattery'] == true;
+      _canFullScreen = st['canFullScreen'] != false;
+    });
+  }
+
   @override
   void dispose() {
     _nameCtrl.dispose();
     _urlCtrl.dispose();
     _tokenCtrl.dispose();
+    _pushUrlCtrl.dispose();
+    _pushSecretCtrl.dispose();
     super.dispose();
   }
  
@@ -155,6 +176,153 @@ class _SettingsTabState extends State<SettingsTab> {
         ),
         const SizedBox(height: 12),
  
+        const Text('画面消灯中・アプリ外での着信設定',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+        Card(
+          child: Column(
+            children: <Widget>[
+              ListTile(
+                leading: Icon(
+                  _ignoringBattery ? Icons.check_circle : Icons.battery_alert,
+                  color: _ignoringBattery ? const Color(0xFF1B8A5A) : Colors.orange,
+                ),
+                title: const Text('バッテリー制限なし（待機維持）'),
+                subtitle: Text(
+                  _ignoringBattery
+                      ? '許可済み（画面消灯中も待機を維持）'
+                      : '未許可：trancefer を「制限なし」に変更してください',
+                ),
+                trailing: OutlinedButton(
+                  onPressed: () async {
+                    await NativeCallBridge.openBatterySettings();
+                    await Future<void>.delayed(const Duration(seconds: 1));
+                    await _refreshCallReadyStatus();
+                  },
+                  child: const Text('設定'),
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: Icon(
+                  _canFullScreen ? Icons.check_circle : Icons.notifications_active,
+                  color: _canFullScreen ? const Color(0xFF1B8A5A) : Colors.orange,
+                ),
+                title: const Text('全画面着信ポップアップ（黒画面点灯）'),
+                subtitle: Text(
+                  _canFullScreen
+                      ? '許可済み（ロック画面上に着信画面を表示）'
+                      : '未許可：「全画面通知を送信」をオンにしてください',
+                ),
+                trailing: OutlinedButton(
+                  onPressed: () async {
+                    await NativeCallBridge.openFullScreenSettings();
+                    await Future<void>.delayed(const Duration(seconds: 1));
+                    await _refreshCallReadyStatus();
+                  },
+                  child: const Text('設定'),
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.refresh, color: Color(0xFF1B8A5A)),
+                title: const Text('着信待機サービスを再確認'),
+                subtitle: const Text('権限変更後に状態を更新します'),
+                trailing: FilledButton.tonal(
+                  onPressed: () async {
+                    await NativeCallBridge.startKeepAlive();
+                    await _refreshCallReadyStatus();
+                  },
+                  child: const Text('更新'),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        const Text('外部プッシュ送信サーバー連携（完全終了時の着信）',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  s.cloud.fcmToken != null && s.cloud.fcmToken!.isNotEmpty
+                      ? '端末プッシュ受信ID（FCM）: 取得済み'
+                      : '端末プッシュ受信ID（FCM）: 未取得（ネット接続後に再起動してください）',
+                  style: const TextStyle(fontSize: 12, color: Colors.black54),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _pushUrlCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'プッシュ送信サーバー URL（https://...）',
+                    hintText: 'GASのウェブアプリURLなどを入力',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _pushSecretCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: '認証キー（サーバー側と同じ文字列）',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    FilledButton(
+                      onPressed: () async {
+                        s.pushServerUrl = _pushUrlCtrl.text.trim();
+                        s.pushServerSecret = _pushSecretCtrl.text.trim();
+                        s.cloud.pushServerUrl = s.pushServerUrl;
+                        s.cloud.pushServerSecret = s.pushServerSecret;
+                        await s.saveImmediate();
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('プッシュ送信サーバー設定を保存しました')),
+                        );
+                      },
+                      child: const Text('連携設定を保存'),
+                    ),
+                    OutlinedButton(
+                      onPressed: _testingPush
+                          ? null
+                          : () async {
+                              setState(() => _testingPush = true);
+                              s.pushServerUrl = _pushUrlCtrl.text.trim();
+                              s.pushServerSecret = _pushSecretCtrl.text.trim();
+                              s.cloud.pushServerUrl = s.pushServerUrl;
+                              s.cloud.pushServerSecret = s.pushServerSecret;
+                              final msg = await s.cloud.sendTestPushToSelf(
+                                callerName: s.myName,
+                              );
+                              if (!mounted) return;
+                              setState(() => _testingPush = false);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text(msg)),
+                              );
+                            },
+                      child: Text(_testingPush ? '送信中...' : '自分へテスト送信'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+
         const Text('セキュリティロック（指紋・暗証番号）',
             style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
         Card(

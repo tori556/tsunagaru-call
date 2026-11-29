@@ -6,6 +6,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
  
 import 'models.dart';
+import 'services/native_call_bridge.dart';
 import 'screens/call_screens.dart';
 import 'screens/chat_screen.dart';
 import 'screens/lock_and_qr_screens.dart';
@@ -68,9 +69,71 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _store.init();
+    NativeCallBridge.setCallActionHandler(_handleNativeCallAction);
+    _store.init().then((_) async {
+      final pending = await NativeCallBridge.consumePendingCallAction();
+      if (pending != null) _handleNativeCallAction(pending);
+    });
   }
  
+  final Set<String> _acceptedCallIds = <String>{};
+
+  void _acceptIncomingCall(IncomingCallPayload call, bool withVideo) {
+    if (!_acceptedCallIds.add(call.callId)) return;
+    final group = _store.findGroup(call.groupId) ??
+        (_store.groups.isNotEmpty
+            ? _store.groups.first
+            : ChatGroup(
+                id: call.groupId,
+                name: call.groupName,
+                category: '個人',
+                members: <String>[_store.myName, call.callerName],
+              ));
+    _store.clearIncomingCall(status: 'active');
+    _navKey.currentState?.push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => CallScreen(
+          store: _store,
+          group: group,
+          initialVideo: withVideo,
+          callId: call.callId,
+        ),
+      ),
+    );
+  }
+
+  void _handleNativeCallAction(Map<String, dynamic> data) {
+    final action = (data['action'] ?? '').toString();
+    final callId = (data['callId'] ?? '').toString();
+    if (action == 'reject') {
+      if (_store.activeIncomingCall?.callId == callId || callId.isEmpty) {
+        _store.clearIncomingCall(status: 'rejected');
+      } else {
+        unawaited(_store.cloud.updateCallStatus(callId, 'rejected'));
+      }
+      return;
+    }
+    if ((action == 'accept' || action == 'show') && callId.isNotEmpty) {
+      final payload = _store.activeIncomingCall?.callId == callId
+          ? _store.activeIncomingCall!
+          : IncomingCallPayload(
+              callId: callId,
+              groupId: (data['groupId'] ?? 'family').toString(),
+              groupName: (data['groupName'] ?? '着信').toString(),
+              callerName: (data['callerName'] ?? '相手').toString(),
+              isVideo: data['isVideo'] == true ||
+                  data['isVideo']?.toString() == 'true',
+              ringtone: (data['ringtone'] ?? '家族ベル').toString(),
+              sentAtEpochMs: DateTime.now().millisecondsSinceEpoch,
+            );
+      if (action == 'accept') {
+        _acceptIncomingCall(payload, payload.isVideo);
+      } else {
+        _store.showExternalIncomingCall(payload);
+      }
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused ||
@@ -117,28 +180,7 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
                     child: IncomingCallScreen(
                       store: _store,
                       payload: call,
-                      onAccept: (bool withVideo) {
-                        final group = _store.findGroup(call.groupId) ??
-                            (_store.groups.isNotEmpty
-                                ? _store.groups.first
-                                : ChatGroup(
-                                    id: call.groupId,
-                                    name: call.groupName,
-                                    category: '個人',
-                                    members: <String>[_store.myName, call.callerName],
-                                  ));
-                        _store.clearIncomingCall(status: 'active');
-                        _navKey.currentState?.push<void>(
-                          MaterialPageRoute<void>(
-                            builder: (_) => CallScreen(
-                              store: _store,
-                              group: group,
-                              initialVideo: withVideo,
-                              callId: call.callId,
-                            ),
-                          ),
-                        );
-                      },
+                      onAccept: (bool withVideo) => _acceptIncomingCall(call, withVideo),
                     ),
                   ),
               ],

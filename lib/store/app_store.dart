@@ -36,6 +36,8 @@ class AppStore extends ChangeNotifier {
   bool noiseCancellationEnabled = true;
   String liveKitUrl = '';
   String liveKitToken = '';
+  String pushServerUrl = '';
+  String pushServerSecret = '';
  
   bool lockEnabled = false;
   bool useBiometrics = true;
@@ -270,6 +272,10 @@ class AppStore extends ChangeNotifier {
             (d['noiseCancellationEnabled'] as bool?) ?? true;
         liveKitUrl = (d['liveKitUrl'] as String?) ?? '';
         liveKitToken = (d['liveKitToken'] as String?) ?? '';
+        pushServerUrl = (d['pushServerUrl'] as String?) ?? '';
+        pushServerSecret = (d['pushServerSecret'] as String?) ?? '';
+        cloud.pushServerUrl = pushServerUrl;
+        cloud.pushServerSecret = pushServerSecret;
         lockEnabled = (d['lockEnabled'] as bool?) ?? false;
         useBiometrics = (d['useBiometrics'] as bool?) ?? true;
         lockGraceSeconds = (d['lockGraceSeconds'] as int?) ?? 30;
@@ -333,6 +339,8 @@ class AppStore extends ChangeNotifier {
           'noiseCancellationEnabled': noiseCancellationEnabled,
           'liveKitUrl': liveKitUrl,
           'liveKitToken': liveKitToken,
+          'pushServerUrl': pushServerUrl,
+          'pushServerSecret': pushServerSecret,
           'lockEnabled': lockEnabled,
           'useBiometrics': useBiometrics,
           'lockGraceSeconds': lockGraceSeconds,
@@ -456,7 +464,7 @@ class AppStore extends ChangeNotifier {
         }
       }
  
-      if (!cloud.isReady) {
+      if (g.scheduledMessages.isNotEmpty) {
         final due = g.scheduledMessages
             .where((m) => m.scheduledFor != null && !now.isBefore(m.scheduledFor!))
             .toList();
@@ -478,6 +486,9 @@ class AppStore extends ChangeNotifier {
                 readBy: <String>[],
               ),
             );
+            if (cloud.isReady && g.messages.isNotEmpty) {
+              unawaited(cloud.pushMessageToCloud(g.id, g.messages.last));
+            }
           }
           changed = true;
         }
@@ -648,12 +659,14 @@ class AppStore extends ChangeNotifier {
     String? forwardedFrom,
     PollData? poll,
     Duration? scheduleDelay,
+    DateTime? scheduledFor,
   }) async {
     final g = findGroup(groupId);
     if (g == null) return;
     final now = DateTime.now();
     final hours = expireHoursOverride ?? defaultExpireHours;
-    final sendAt = scheduleDelay != null ? now.add(scheduleDelay) : now;
+    final targetSchedule = scheduledFor ?? (scheduleDelay != null ? now.add(scheduleDelay) : null);
+    final sendAt = targetSchedule ?? now;
     final expiresAt = hours > 0 ? sendAt.add(Duration(hours: hours)) : null;
     final msgId = 'm_${now.microsecondsSinceEpoch}';
  
@@ -697,12 +710,12 @@ class AppStore extends ChangeNotifier {
       media: finalMedia,
       viewOncePhoto: viewOncePhoto,
       expiresAt: expiresAt,
-      scheduledFor: scheduleDelay != null ? sendAt : null,
+      scheduledFor: targetSchedule,
       readBy: <String>[],
       poll: poll,
     );
  
-    if (scheduleDelay != null) {
+    if (targetSchedule != null) {
       g.scheduledMessages.add(msg);
     } else {
       g.messages.add(msg);
@@ -875,8 +888,16 @@ class AppStore extends ChangeNotifier {
  
   void _startRingingFeedback(IncomingCallPayload payload) {
     _stopRingingFeedback();
-    unawaited(CloudSyncService.showIncomingCallNotification(payload));
-    unawaited(NativeCallBridge.startRingtone());
+    unawaited(
+      NativeCallBridge.showIncomingCallPopup(
+        callId: payload.callId,
+        groupId: payload.groupId,
+        groupName: payload.groupName,
+        callerName: payload.callerName,
+        isVideo: payload.isVideo,
+        ringtone: payload.ringtone,
+      ),
+    );
     HapticFeedback.vibrate();
     _ringTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (activeIncomingCall == null) {
@@ -890,7 +911,19 @@ class AppStore extends ChangeNotifier {
   void _stopRingingFeedback() {
     _ringTimer?.cancel();
     _ringTimer = null;
-    unawaited(NativeCallBridge.stopRingtone());
+    unawaited(NativeCallBridge.dismissIncomingCallPopup());
+  }
+
+  void showExternalIncomingCall(IncomingCallPayload payload) {
+    activeIncomingCall = payload;
+    notifyListeners();
+  }
+
+  Future<void> cancelScheduledMessage(String groupId, String messageId) async {
+    final g = findGroup(groupId);
+    if (g == null) return;
+    g.scheduledMessages.removeWhere((m) => m.id == messageId);
+    await saveImmediate();
   }
 
   void clearIncomingCall({required String status}) {

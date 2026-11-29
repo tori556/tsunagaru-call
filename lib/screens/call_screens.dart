@@ -7,6 +7,8 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import '../models.dart';
 import '../services/core_services.dart';
 import '../services/webrtc_call_service.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
+
 import '../services/native_call_bridge.dart';
 import '../store/app_store.dart';
  
@@ -22,6 +24,157 @@ class IncomingCallScreen extends StatelessWidget {
   final IncomingCallPayload payload;
   final void Function(bool withVideo) onAccept;
  
+  Widget _buildCallStage(List<lk.Participant> liveParticipants) {
+    if (liveParticipants.isEmpty &&
+        (_webrtc.hasRemoteVideo || _webrtc.hasLocalVideo)) {
+      return Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          if (_webrtc.hasRemoteVideo)
+            rtc.RTCVideoView(
+              _webrtc.remoteRenderer,
+              objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+            )
+          else
+            rtc.RTCVideoView(
+              _webrtc.localRenderer,
+              mirror: _frontCamera,
+              objectFit: rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+            ),
+          if (!_webrtc.hasRemoteVideo)
+            Positioned(
+              left: 16,
+              right: 16,
+              top: 16,
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xAA000000),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: const Text(
+                    '相手の映像を待っています...',
+                    style: TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+          if (_webrtc.hasRemoteVideo && _webrtc.hasLocalVideo)
+            Positioned(
+              right: 12,
+              top: 12,
+              width: 112,
+              height: 156,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.black,
+                    border: Border.all(color: Colors.white54, width: 1.5),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: rtc.RTCVideoView(
+                    _webrtc.localRenderer,
+                    mirror: _frontCamera,
+                    objectFit:
+                        rtc.RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 2,
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+      ),
+      itemCount: liveParticipants.isNotEmpty
+          ? liveParticipants.length
+          : widget.group.members.length,
+      itemBuilder: (_, int i) {
+        if (liveParticipants.isNotEmpty) {
+          final p = liveParticipants[i];
+          final track = _activeVideo(p);
+          final label = p.name.isNotEmpty ? p.name : p.identity;
+          return Container(
+            decoration: BoxDecoration(
+              color: const Color(0xFF222F3D),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                if (track != null)
+                  lk.VideoTrackRenderer(track)
+                else
+                  Center(
+                    child: CircleAvatar(
+                      radius: 28,
+                      child: Text(initialLetter(label)),
+                    ),
+                  ),
+                Positioned(
+                  left: 8,
+                  bottom: 8,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0x99000000),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      label,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        final member = widget.group.members[i];
+        final isMe = member == widget.store.myName;
+        return Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFF222F3D),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: isMe && _camOn ? Colors.greenAccent : Colors.white24,
+            ),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              CircleAvatar(radius: 28, child: Text(initialLetter(member))),
+              const SizedBox(height: 8),
+              Text(member, style: const TextStyle(color: Colors.white)),
+              Text(
+                isMe
+                    ? '${_micOn ? "マイクON" : "ミュート"} / ${_camOn ? "カメラON" : "カメラOFF"}'
+                    : '参加中',
+                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -140,6 +293,7 @@ class _CallScreenState extends State<CallScreen> {
   final WebRtcCallService _webrtc = WebRtcCallService();
   bool _micOn = true;
   bool _speakerOn = false;
+  bool _frontCamera = true;
   late bool _camOn;
   late bool _noiseCancel;
   bool _connecting = false;
@@ -151,6 +305,7 @@ class _CallScreenState extends State<CallScreen> {
   void initState() {
     super.initState();
     _camOn = widget.initialVideo;
+    _speakerOn = widget.initialVideo;
     _noiseCancel = widget.store.noiseCancellationEnabled;
     _activeCallId =
         widget.callId ?? 'call_${DateTime.now().millisecondsSinceEpoch}';
@@ -190,6 +345,9 @@ class _CallScreenState extends State<CallScreen> {
           if (mounted) setState(() => _status = s);
         },
         onRemoteEnded: _handleRemoteEnded,
+        onMediaChanged: () {
+          if (mounted) setState(() {});
+        },
       );
       return;
     }
@@ -257,6 +415,11 @@ class _CallScreenState extends State<CallScreen> {
     await _webrtc.setSpeakerphoneOn(_speakerOn);
   }
  
+  Future<void> _switchCamera() async {
+    await _webrtc.switchCamera();
+    if (mounted) setState(() => _frontCamera = !_frontCamera);
+  }
+
   Future<void> _toggleCam() async {
     if (!_camOn) {
       final ok = await NetworkGuard.confirmIfNotWifi(
@@ -267,6 +430,7 @@ class _CallScreenState extends State<CallScreen> {
       if (!ok || !mounted) return;
     }
     setState(() => _camOn = !_camOn);
+    unawaited(_webrtc.setCameraEnabled(_camOn));
     try {
       await _room?.localParticipant?.setCameraEnabled(_camOn);
     } catch (e, s) {
@@ -437,86 +601,7 @@ class _CallScreenState extends State<CallScreen> {
         children: <Widget>[
           if (_connecting) const LinearProgressIndicator(),
           Expanded(
-            child: GridView.builder(
-              padding: const EdgeInsets.all(12),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 2,
-                mainAxisSpacing: 10,
-                crossAxisSpacing: 10,
-              ),
-              itemCount: liveParticipants.isNotEmpty
-                  ? liveParticipants.length
-                  : widget.group.members.length,
-              itemBuilder: (_, int i) {
-                if (liveParticipants.isNotEmpty) {
-                  final p = liveParticipants[i];
-                  final track = _activeVideo(p);
-                  final label = p.name.isNotEmpty ? p.name : p.identity;
-                  return Container(
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF222F3D),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: <Widget>[
-                        if (track != null)
-                          lk.VideoTrackRenderer(track)
-                        else
-                          Center(
-                            child: CircleAvatar(
-                              radius: 28,
-                              child: Text(initialLetter(label)),
-                            ),
-                          ),
-                        Positioned(
-                          left: 8,
-                          bottom: 8,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: const Color(0x99000000),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Text(
-                              label,
-                              style: const TextStyle(color: Colors.white, fontSize: 12),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }
- 
-                final member = widget.group.members[i];
-                final isMe = member == widget.store.myName;
-                return Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF222F3D),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: isMe && _camOn ? Colors.greenAccent : Colors.white24,
-                    ),
-                  ),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: <Widget>[
-                      CircleAvatar(radius: 28, child: Text(initialLetter(member))),
-                      const SizedBox(height: 8),
-                      Text(member, style: const TextStyle(color: Colors.white)),
-                      Text(
-                        isMe
-                            ? '${_micOn ? "マイクON" : "ミュート"} / ${_camOn ? "カメラON" : "カメラOFF"}'
-                            : '参加中',
-                        style: const TextStyle(color: Colors.white70, fontSize: 11),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
+            child: _buildCallStage(liveParticipants),
           ),
           SafeArea(
             child: Padding(
@@ -544,6 +629,12 @@ class _CallScreenState extends State<CallScreen> {
                     icon: Icon(_camOn ? Icons.videocam : Icons.videocam_off),
                     tooltip: 'カメラ切替',
                   ),
+                  if (_camOn)
+                    IconButton.filled(
+                      onPressed: _switchCamera,
+                      icon: const Icon(Icons.cameraswitch),
+                      tooltip: 'カメラ前後切替',
+                    ),
                   IconButton.filled(
                     onPressed: () {
                       setState(() => _noiseCancel = !_noiseCancel);

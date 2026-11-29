@@ -800,6 +800,136 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
  
+  String _formatScheduleDateTime(DateTime dt) {
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '${dt.year}年${dt.month}月${dt.day}日 $hh:$mm';
+  }
+
+  Future<void> _sendScheduledText(DateTime targetAt) async {
+    final text = _inputCtrl.text.trim();
+    if (text.isEmpty) return;
+    await widget.store.sendMessage(
+      widget.groupId,
+      text: text,
+      expireHoursOverride: _expireOverride,
+      silent: _silentMode,
+      replyToId: _replyTarget?.id,
+      replyPreview: _replyTarget != null
+          ? '${_replyTarget!.sender}: ${_replyTarget!.text}'
+          : null,
+      scheduledFor: targetAt,
+    );
+    _inputCtrl.clear();
+    if (!mounted) return;
+    setState(() {
+      _replyTarget = null;
+      _isTyping = false;
+    });
+    final hh = targetAt.hour.toString().padLeft(2, '0');
+    final mm = targetAt.minute.toString().padLeft(2, '0');
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '${targetAt.month}月${targetAt.day}日 $hh:$mm に予約送信をセットしました',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openScheduledListSheet(ChatGroup group) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (BuildContext bc) => AnimatedBuilder(
+        animation: widget.store,
+        builder: (_, __) {
+          final current = widget.store.findGroup(group.id) ?? group;
+          final list = List<ChatMessage>.from(current.scheduledMessages)
+            ..sort((a, b) {
+              final ad = a.scheduledFor ?? a.createdAt;
+              final bd = b.scheduledFor ?? b.createdAt;
+              return ad.compareTo(bd);
+            });
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Text(
+                        '予約送信の一覧（${list.length}件）',
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(bc).pop(),
+                      ),
+                    ],
+                  ),
+                  if (list.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 20),
+                      child: Text('予約中のメッセージはありません'),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 320),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: list.length,
+                        separatorBuilder: (_, __) => const Divider(height: 1),
+                        itemBuilder: (_, int i) {
+                          final item = list[i];
+                          final dt = item.scheduledFor ?? item.createdAt;
+                          return ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(
+                              Icons.schedule_send,
+                              color: Color(0xFF1B8A5A),
+                            ),
+                            title: Text(
+                              _formatScheduleDateTime(dt),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13,
+                              ),
+                            ),
+                            subtitle: Text(
+                              item.text,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            trailing: IconButton(
+                              tooltip: '予約を取り消す',
+                              icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                              onPressed: () async {
+                                await widget.store.cancelScheduledMessage(
+                                  current.id,
+                                  item.id,
+                                );
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _openSchedulePicker() async {
     if (_inputCtrl.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -807,24 +937,201 @@ class _ChatScreenState extends State<ChatScreen> {
       );
       return;
     }
-    final mins = await showModalBottomSheet<int>(
+    final now0 = DateTime.now();
+    DateTime selected = DateTime(
+      now0.year,
+      now0.month,
+      now0.day,
+      now0.hour,
+      now0.minute,
+    ).add(const Duration(minutes: 10));
+
+    final chosen = await showModalBottomSheet<DateTime>(
       context: context,
-      builder: (BuildContext bc) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: const <int>[1, 5, 30, 60]
-              .map(
-                (int m) => ListTile(
-                  leading: const Icon(Icons.schedule_send),
-                  title: Text('$m分後に自動送信'),
-                  onTap: () => Navigator.of(bc).pop(m),
-                ),
-              )
-              .toList(),
-        ),
+      isScrollControlled: true,
+      builder: (BuildContext bc) => StatefulBuilder(
+        builder: (BuildContext sheetCtx, StateSetter setSheetState) {
+          final isPast = !selected.isAfter(DateTime.now());
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                14,
+                16,
+                MediaQuery.of(sheetCtx).viewPadding.bottom + 24,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const Icon(Icons.schedule_send, color: Color(0xFF1B8A5A)),
+                      const SizedBox(width: 8),
+                      const Text(
+                        '送信日時を指定（予約送信）',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(bc).pop(),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF1F8F5),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: isPast ? Colors.redAccent : const Color(0x661B8A5A),
+                      ),
+                    ),
+                    child: Column(
+                      children: <Widget>[
+                        Text(
+                          _formatScheduleDateTime(selected),
+                          style: const TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF145339),
+                          ),
+                        ),
+                        if (isPast)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 4),
+                            child: Text(
+                              '現在より後の日時を選んでください',
+                              style: TextStyle(
+                                color: Colors.redAccent,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.calendar_today, size: 18),
+                          label: Text('${selected.month}月${selected.day}日 を変更'),
+                          onPressed: () async {
+                            final now = DateTime.now();
+                            final pickedDate = await showDatePicker(
+                              context: sheetCtx,
+                              initialDate: selected.isBefore(now) ? now : selected,
+                              firstDate: DateTime(now.year, now.month, now.day),
+                              lastDate: now.add(const Duration(days: 365)),
+                            );
+                            if (pickedDate != null) {
+                              setSheetState(() {
+                                selected = DateTime(
+                                  pickedDate.year,
+                                  pickedDate.month,
+                                  pickedDate.day,
+                                  selected.hour,
+                                  selected.minute,
+                                );
+                              });
+                            }
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.access_time, size: 18),
+                          label: Text(
+                            '${selected.hour.toString().padLeft(2, '0')}:${selected.minute.toString().padLeft(2, '0')} を変更',
+                          ),
+                          onPressed: () async {
+                            final pickedTime = await showTimePicker(
+                              context: sheetCtx,
+                              initialTime: TimeOfDay.fromDateTime(selected),
+                            );
+                            if (pickedTime != null) {
+                              setSheetState(() {
+                                selected = DateTime(
+                                  selected.year,
+                                  selected.month,
+                                  selected.day,
+                                  pickedTime.hour,
+                                  pickedTime.minute,
+                                );
+                              });
+                            }
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      ActionChip(
+                        label: const Text('10分後'),
+                        onPressed: () {
+                          final t = DateTime.now().add(const Duration(minutes: 10));
+                          setSheetState(() {
+                            selected = DateTime(t.year, t.month, t.day, t.hour, t.minute);
+                          });
+                        },
+                      ),
+                      ActionChip(
+                        label: const Text('1時間後'),
+                        onPressed: () {
+                          final t = DateTime.now().add(const Duration(hours: 1));
+                          setSheetState(() {
+                            selected = DateTime(t.year, t.month, t.day, t.hour, t.minute);
+                          });
+                        },
+                      ),
+                      ActionChip(
+                        label: const Text('明日の朝8:00'),
+                        onPressed: () {
+                          final t = DateTime.now().add(const Duration(days: 1));
+                          setSheetState(() {
+                            selected = DateTime(t.year, t.month, t.day, 8, 0);
+                          });
+                        },
+                      ),
+                      ActionChip(
+                        label: const Text('明日の夜20:00'),
+                        onPressed: () {
+                          final t = DateTime.now().add(const Duration(days: 1));
+                          setSheetState(() {
+                            selected = DateTime(t.year, t.month, t.day, 20, 0);
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: isPast ? null : () => Navigator.of(bc).pop(selected),
+                    icon: const Icon(Icons.check),
+                    label: const Text('この日時で予約送信する'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
-    if (mins != null) await _sendNow(delay: Duration(minutes: mins));
+    if (chosen != null) {
+      await _sendScheduledText(chosen);
+    }
   }
  
   void _openMentionPicker(ChatGroup group) {
@@ -1357,12 +1664,26 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                 ),
               if (group.scheduledMessages.isNotEmpty)
-                Container(
-                  width: double.infinity,
-                  color: const Color(0xFFE3F2FD),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  child: Text('予約送信待機中: ${group.scheduledMessages.length}件',
-                      style: const TextStyle(fontSize: 12)),
+                InkWell(
+                  onTap: () => _openScheduledListSheet(group),
+                  child: Container(
+                    width: double.infinity,
+                    color: const Color(0xFFE3F2FD),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Row(
+                      children: <Widget>[
+                        const Icon(Icons.schedule_send, size: 15, color: Color(0xFF1565C0)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '予約送信待機中: ${group.scheduledMessages.length}件（タップして日時確認・取消）',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                        const Icon(Icons.chevron_right, size: 16),
+                      ],
+                    ),
+                  ),
                 ),
               Expanded(
                 child: ListView.builder(

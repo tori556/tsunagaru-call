@@ -9,6 +9,11 @@ class WebRtcCallService {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
   MediaStream? _remoteStream;
+  final RTCVideoRenderer localRenderer = RTCVideoRenderer();
+  final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
+  bool _renderersInitialized = false;
+  bool hasLocalVideo = false;
+  bool hasRemoteVideo = false;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _docSub;
   final Set<String> _addedCandidates = <String>{};
   final List<Map<String, dynamic>> _pendingCandidates =
@@ -19,6 +24,14 @@ class WebRtcCallService {
   bool _disposed = false;
   bool _remoteEndedNotified = false;
   bool _speakerOn = false;
+  void Function()? _onMediaChanged;
+
+  Future<void> _ensureRenderers() async {
+    if (_renderersInitialized) return;
+    await localRenderer.initialize();
+    await remoteRenderer.initialize();
+    _renderersInitialized = true;
+  }
 
   Future<void> _flushPendingCandidates() async {
     if (_disposed || _pc == null || !_remoteDescSet) return;
@@ -65,23 +78,50 @@ class WebRtcCallService {
     bool speakerOn = false,
     required void Function(String status) onStatus,
     void Function()? onRemoteEnded,
+    void Function()? onMediaChanged,
   }) async {
     try {
       _speakerOn = speakerOn;
-      onStatus('マイク・音声接続を準備中...');
-      await NativeCallBridge.stopRingtone();
+      _onMediaChanged = onMediaChanged;
+      onStatus(video ? 'カメラ・音声接続を準備中...' : 'マイク・音声接続を準備中...');
+      await NativeCallBridge.dismissIncomingCallPopup();
+      await _ensureRenderers();
       await _activateCallAudio();
 
-      _localStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
-        'audio': <String, dynamic>{
-          'echoCancellation': true,
-          'noiseSuppression': true,
-          'autoGainControl': true,
-        },
-        'video': video,
-      });
+      try {
+        _localStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+          'audio': <String, dynamic>{
+            'echoCancellation': true,
+            'noiseSuppression': true,
+            'autoGainControl': true,
+          },
+          'video': video
+              ? <String, dynamic>{
+                  'facingMode': 'user',
+                  'width': <String, dynamic>{'ideal': 640},
+                  'height': <String, dynamic>{'ideal': 480},
+                  'frameRate': <String, dynamic>{'ideal': 24},
+                }
+              : false,
+        });
+      } catch (_) {
+        _localStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+          'audio': true,
+          'video': video,
+        });
+      }
+
       for (final track in _localStream!.getAudioTracks()) {
         track.enabled = micOn;
+      }
+      final localVideos = _localStream!.getVideoTracks();
+      for (final track in localVideos) {
+        track.enabled = video;
+      }
+      if (localVideos.isNotEmpty) {
+        localRenderer.srcObject = _localStream;
+        hasLocalVideo = video;
+        _onMediaChanged?.call();
       }
 
       final config = <String, dynamic>{
@@ -99,17 +139,48 @@ class WebRtcCallService {
         await _pc!.addTrack(track, _localStream!);
       }
 
-      _pc!.onTrack = (RTCTrackEvent event) {
+      _pc!.onTrack = (RTCTrackEvent event) async {
         if (_disposed) return;
         if (event.streams.isNotEmpty) {
           _remoteStream = event.streams.first;
+        } else {
+          _remoteStream ??= await createLocalMediaStream('remote_call_stream');
+          await _remoteStream!.addTrack(event.track);
+        }
+        if (_remoteStream != null) {
           for (final t in _remoteStream!.getAudioTracks()) {
             t.enabled = true;
+          }
+          for (final t in _remoteStream!.getVideoTracks()) {
+            t.enabled = true;
+          }
+          remoteRenderer.srcObject = _remoteStream;
+          if (event.track.kind == 'video' ||
+              _remoteStream!.getVideoTracks().isNotEmpty) {
+            hasRemoteVideo = true;
           }
         }
         if (event.track.kind == 'audio') {
           event.track.enabled = true;
         }
+        _onMediaChanged?.call();
+        unawaited(_activateCallAudio());
+      };
+
+      _pc!.onAddStream = (MediaStream stream) {
+        if (_disposed) return;
+        _remoteStream = stream;
+        for (final t in stream.getAudioTracks()) {
+          t.enabled = true;
+        }
+        for (final t in stream.getVideoTracks()) {
+          t.enabled = true;
+        }
+        remoteRenderer.srcObject = stream;
+        if (stream.getVideoTracks().isNotEmpty) {
+          hasRemoteVideo = true;
+        }
+        _onMediaChanged?.call();
         unawaited(_activateCallAudio());
       };
 
@@ -118,9 +189,11 @@ class WebRtcCallService {
         if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
             state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
           unawaited(_activateCallAudio());
-          onStatus('通話中（音声接続完了）');
+          onStatus(hasRemoteVideo || hasLocalVideo
+              ? '通話中（映像・音声接続完了）'
+              : '通話中（音声接続完了）');
         } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
-          onStatus('音声接続に失敗しました（通信環境を確認してください）');
+          onStatus('通話接続に失敗しました（通信環境を確認してください）');
         }
       };
 
@@ -128,9 +201,11 @@ class WebRtcCallService {
         if (_disposed) return;
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
           unawaited(_activateCallAudio());
-          onStatus('通話中（音声接続完了）');
+          onStatus(hasRemoteVideo || hasLocalVideo
+              ? '通話中（映像・音声接続完了）'
+              : '通話中（音声接続完了）');
         } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-          onStatus('音声接続に失敗しました（通信環境を確認してください）');
+          onStatus('通話接続に失敗しました（通信環境を確認してください）');
         }
       };
 
@@ -154,7 +229,7 @@ class WebRtcCallService {
       if (isCaller) {
         final offer = await _pc!.createOffer(<String, dynamic>{
           'offerToReceiveAudio': 1,
-          'offerToReceiveVideo': video ? 1 : 0,
+          'offerToReceiveVideo': 1,
         });
         await _pc!.setLocalDescription(offer);
         await callDoc.set(<String, dynamic>{
@@ -162,7 +237,7 @@ class WebRtcCallService {
         }, SetOptions(merge: true));
         onStatus('相手の応答を待っています...');
       } else {
-        onStatus('発信者と音声を接続中...');
+        onStatus('発信者と接続中...');
       }
 
       _docSub = callDoc.snapshots().listen((snap) async {
@@ -195,7 +270,7 @@ class WebRtcCallService {
             _applyingRemoteDesc = false;
             final answer = await _pc!.createAnswer(<String, dynamic>{
               'offerToReceiveAudio': 1,
-              'offerToReceiveVideo': video ? 1 : 0,
+              'offerToReceiveVideo': 1,
             });
             await _pc!.setLocalDescription(answer);
             await callDoc.set(<String, dynamic>{
@@ -218,7 +293,7 @@ class WebRtcCallService {
             );
             _remoteDescSet = true;
             _applyingRemoteDesc = false;
-            onStatus('音声経路を確立中...');
+            onStatus('接続経路を確立中...');
             await _flushPendingCandidates();
           }
 
@@ -244,13 +319,13 @@ class WebRtcCallService {
         } catch (e) {
           _applyingRemoteDesc = false;
           if (!_disposed) {
-            onStatus('音声接続エラー: $e');
+            onStatus('通話接続エラー: $e');
           }
         }
       });
     } catch (e) {
       if (!_disposed) {
-        onStatus('音声接続エラー: $e');
+        onStatus('通話接続エラー: $e');
       }
     }
   }
@@ -263,6 +338,27 @@ class WebRtcCallService {
     }
   }
 
+  Future<void> setCameraEnabled(bool enabled) async {
+    final stream = _localStream;
+    if (stream == null) return;
+    final videos = stream.getVideoTracks();
+    for (final track in videos) {
+      track.enabled = enabled;
+    }
+    hasLocalVideo = enabled && videos.isNotEmpty;
+    _onMediaChanged?.call();
+  }
+
+  Future<void> switchCamera() async {
+    final stream = _localStream;
+    if (stream == null) return;
+    final videos = stream.getVideoTracks();
+    if (videos.isEmpty) return;
+    try {
+      await Helper.switchCamera(videos.first);
+    } catch (_) {}
+  }
+
   Future<void> dispose() async {
     _disposed = true;
     await _docSub?.cancel();
@@ -271,6 +367,15 @@ class WebRtcCallService {
       await Helper.setSpeakerphoneOn(false);
     } catch (_) {}
     await NativeCallBridge.setCallAudioMode(inCall: false, speakerOn: false);
+    if (_renderersInitialized) {
+      try {
+        localRenderer.srcObject = null;
+        remoteRenderer.srcObject = null;
+        await localRenderer.dispose();
+        await remoteRenderer.dispose();
+      } catch (_) {}
+      _renderersInitialized = false;
+    }
     if (_remoteStream != null) {
       for (final track in _remoteStream!.getTracks()) {
         track.stop();
