@@ -9,10 +9,10 @@ class WebRtcCallService {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
   MediaStream? _remoteStream;
-  StreamSubscription<DocumentSnapshot>>? _docSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _docSub;
   final Set<String> _addedCandidates = <String>{};
-  final List> _pendingCandidates =
-      >[];
+  final List<Map<String, dynamic>> _pendingCandidates =
+      <Map<String, dynamic>>[];
   bool _remoteDescSet = false;
   bool _applyingRemoteDesc = false;
   bool _answerCreated = false;
@@ -21,7 +21,7 @@ class WebRtcCallService {
 
   Future<void> _flushPendingCandidates() async {
     if (_disposed || _pc == null || !_remoteDescSet) return;
-    final items = List>.from(_pendingCandidates);
+    final items = List<Map<String, dynamic>>.from(_pendingCandidates);
     _pendingCandidates.clear();
     for (final item in items) {
       if (_disposed || _pc == null) return;
@@ -74,7 +74,7 @@ class WebRtcCallService {
 
       final config = <String, dynamic>{
         'sdpSemantics': 'unified-plan',
-        'iceServers': >[
+        'iceServers': <Map<String, dynamic>>[
           <String, dynamic>{'urls': 'stun:stun.l.google.com:19302'},
           <String, dynamic>{'urls': 'stun:stun1.l.google.com:19302'},
           <String, dynamic>{'urls': 'stun:stun2.l.google.com:19302'},
@@ -97,15 +97,6 @@ class WebRtcCallService {
         }
         if (event.track.kind == 'audio') {
           event.track.enabled = true;
-        }
-        unawaited(_activateCallAudio());
-      };
-
-      _pc!.onAddStream = (MediaStream stream) {
-        if (_disposed) return;
-        _remoteStream = stream;
-        for (final t in stream.getAudioTracks()) {
-          t.enabled = true;
         }
         unawaited(_activateCallAudio());
       };
@@ -138,7 +129,7 @@ class WebRtcCallService {
       _pc!.onIceCandidate = (RTCIceCandidate cand) {
         if (cand.candidate == null || _disposed) return;
         callDoc.set(<String, dynamic>{
-          myCandField: FieldValue.arrayUnion(>[
+          myCandField: FieldValue.arrayUnion(<Map<String, dynamic>>[
             <String, dynamic>{
               'candidate': cand.candidate,
               'sdpMid': cand.sdpMid,
