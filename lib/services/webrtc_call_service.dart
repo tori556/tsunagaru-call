@@ -75,8 +75,9 @@ class WebRtcCallService {
   void Function()? _onRemoteEnded;
   void Function()? _onMediaChanged;
 
-  RTCVideoRenderer get remoteRenderer =>
-      _peers.values.isNotEmpty ? _peers.values.first.renderer : _fallbackRemoteRenderer;
+  RTCVideoRenderer get remoteRenderer => _peers.values.isNotEmpty
+      ? _peers.values.first.renderer
+      : _fallbackRemoteRenderer;
 
   bool get hasRemoteVideo => _peers.values.any((_PeerSession s) => s.hasVideo);
 
@@ -527,7 +528,6 @@ class WebRtcCallService {
         await _createAndSendOffer(session);
       }
 
-      // すでに届いている Offer / Answer / ICE を即座に処理
       final rawMesh = _lastCallData['mesh'];
       if (rawMesh is Map && rawMesh[pairId] is Map) {
         await _handleConnectionUpdate(
@@ -778,7 +778,9 @@ class WebRtcCallService {
           final rawParticipants = _lastCallData['participants'];
           if (rawParticipants is Map) {
             rawParticipants.forEach((dynamic k, dynamic v) {
-              if (k.toString() != _myPeerId && v is Map && v['active'] == true) {
+              if (k.toString() != _myPeerId &&
+                  v is Map &&
+                  v['active'] == true) {
                 othersActive = true;
               }
             });
