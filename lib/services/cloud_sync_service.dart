@@ -56,7 +56,7 @@ class CloudSyncService {
   String pushServerUrl = '';
   String pushServerSecret = '';
   final Map<String, List<String>> _callTargetTokens =
-      <String, List<String>__{};
+      <String, List<String>>{};
   String statusLabel = 'ローカルモード（google-services.json 未設定）';
  
   final Set<String> _handledCallIds = <String>{};
