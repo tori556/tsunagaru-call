@@ -32,7 +32,13 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
   } catch (_) {}
- 
+  try {
+    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    await localNotificationsPlugin.initialize(
+      const InitializationSettings(android: androidInit),
+    );
+  } catch (_) {}
+
   final data = message.data;
   if (data['type'] == 'incoming_call') {
     final payload = IncomingCallPayload.fromMap(data);
@@ -126,6 +132,11 @@ class CloudSyncService {
             try {
               final map = jsonDecode(res.payload!) as JsonMap;
               final payload = IncomingCallPayload.fromMap(map);
+              if (res.actionId == 'reject_call') {
+                unawaited(updateCallStatus(payload.callId, 'rejected'));
+                onCallCancelled?.call(payload.callId);
+                return;
+              }
               if (!payload.isStale) {
                 onIncomingCall?.call(payload);
               }
@@ -134,6 +145,21 @@ class CloudSyncService {
         },
       );
  
+      final launchDetails =
+          await localNotificationsPlugin.getNotificationAppLaunchDetails();
+      final launchResp = launchDetails?.notificationResponse;
+      if (launchDetails?.didNotificationLaunchApp == true &&
+          launchResp?.payload != null &&
+          launchResp!.payload!.isNotEmpty) {
+        try {
+          final map = jsonDecode(launchResp.payload!) as JsonMap;
+          final payload = IncomingCallPayload.fromMap(map);
+          if (!payload.isStale) {
+            onIncomingCall?.call(payload);
+          }
+        } catch (_) {}
+      }
+
       final androidPlugin =
           localNotificationsPlugin.resolvePlatformSpecificImplementation<
               AndroidFlutterLocalNotificationsPlugin>();
@@ -182,13 +208,30 @@ class CloudSyncService {
   ) async {
     final chId = ringtoneChannelId(payload.ringtone);
     final notifId = payload.callId.hashCode & 0x7fffffff;
+    try {
+      final androidPlugin =
+          localNotificationsPlugin.resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>();
+      await androidPlugin?.createNotificationChannel(
+        AndroidNotificationChannel(
+          chId,
+          '着信通知（${payload.ringtone}）',
+          description: 'アプリ終了時にも着信画面・着信音を表示するチャンネル',
+          importance: Importance.max,
+          playSound: true,
+          enableVibration: true,
+          audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
+        ),
+      );
+    } catch (_) {}
+
     final details = NotificationDetails(
       android: AndroidNotificationDetails(
         chId,
         '着信通知（${payload.ringtone}）',
         channelDescription: 'tranceferの着信通知',
         importance: Importance.max,
-        priority: Priority.high,
+        priority: Priority.max,
         category: AndroidNotificationCategory.call,
         fullScreenIntent: true,
         ongoing: true,
@@ -198,6 +241,20 @@ class CloudSyncService {
         visibility: NotificationVisibility.public,
         audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
         additionalFlags: Int32List.fromList(<int>[4]),
+        actions: const <AndroidNotificationAction>[
+          AndroidNotificationAction(
+            'accept_call',
+            '応答',
+            showsUserInterface: true,
+            cancelNotification: true,
+          ),
+          AndroidNotificationAction(
+            'reject_call',
+            '拒否',
+            showsUserInterface: false,
+            cancelNotification: true,
+          ),
+        ],
       ),
     );
     await localNotificationsPlugin.show(

@@ -290,7 +290,7 @@ object CallAudioHelper {{
             builder
                 .setSmallIcon(android.R.drawable.sym_call_incoming)
                 .setContentTitle(safeCaller)
-                .setContentText("$callTypeLabel（$groupName）")
+                .setContentText("${{callTypeLabel}}（${{groupName}}）")
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
@@ -348,8 +348,9 @@ import android.content.Intent
 
 class IncomingCallActionReceiver : BroadcastReceiver() {{
     override fun onReceive(context: Context, intent: Intent?) {{
-        val action = intent?.getStringExtra("incoming_call_action") ?: return
-        val callId = intent.getStringExtra("call_id") ?: ""
+        val safeIntent = intent ?: return
+        val action = safeIntent.getStringExtra("incoming_call_action") ?: return
+        val callId = safeIntent.getStringExtra("call_id") ?: ""
         CallAudioHelper.dismissIncomingCallPopup(context)
         if (action == "reject") {{
             MainActivity.dispatchCallAction(
@@ -363,40 +364,6 @@ class IncomingCallActionReceiver : BroadcastReceiver() {{
 }}
 """
         (kt.parent / "IncomingCallActionReceiver.kt").write_text(receiver_kt, encoding="utf-8")
-
-        fcm_service_kt = f"""package {pkg_name}
-
-import com.google.firebase.messaging.RemoteMessage
-import io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingService
-import kotlin.math.abs
-
-class TsunagaruFcmService : FlutterFirebaseMessagingService() {{
-    override fun onMessageReceived(remoteMessage: RemoteMessage) {{
-        val data = remoteMessage.data
-        val type = data["type"] ?: ""
-        if (type == "incoming_call") {{
-            val sentMs = data["sentAtEpochMs"]?.toLongOrNull() ?: System.currentTimeMillis()
-            if (abs(System.currentTimeMillis() - sentMs) <= 120_000L) {{
-                CallAudioHelper.showIncomingCallPopup(
-                    context = applicationContext,
-                    callId = data["callId"] ?: "",
-                    groupId = data["groupId"] ?: "family",
-                    groupName = data["groupName"] ?: "着信",
-                    callerName = data["callerName"] ?: "相手",
-                    isVideo = (data["isVideo"] ?: "false") == "true",
-                    ringtone = data["ringtone"] ?: "家族ベル"
-                )
-            }}
-            return
-        }} else if (type == "cancel_call") {{
-            CallAudioHelper.dismissIncomingCallPopup(applicationContext)
-            return
-        }}
-        super.onMessageReceived(remoteMessage)
-    }}
-}}
-"""
-        (kt.parent / "TsunagaruFcmService.kt").write_text(fcm_service_kt, encoding="utf-8")
 
         main_kt = f"""package {pkg_name}
 
@@ -469,15 +436,16 @@ class MainActivity : FlutterFragmentActivity() {{
     }}
 
     private fun handleCallIntent(intent: Intent?) {{
-        val action = intent?.getStringExtra("incoming_call_action") ?: return
+        val safeIntent = intent ?: return
+        val action = safeIntent.getStringExtra("incoming_call_action") ?: return
         if (action.isEmpty()) return
-        val callId = intent.getStringExtra("call_id") ?: ""
-        val groupId = intent.getStringExtra("group_id") ?: "family"
-        val groupName = intent.getStringExtra("group_name") ?: "着信"
-        val callerName = intent.getStringExtra("caller_name") ?: "相手"
-        val isVideo = intent.getBooleanExtra("is_video", false)
-        val ringtone = intent.getStringExtra("ringtone") ?: "家族ベル"
-        intent.removeExtra("incoming_call_action")
+        val callId = safeIntent.getStringExtra("call_id") ?: ""
+        val groupId = safeIntent.getStringExtra("group_id") ?: "family"
+        val groupName = safeIntent.getStringExtra("group_name") ?: "着信"
+        val callerName = safeIntent.getStringExtra("caller_name") ?: "相手"
+        val isVideo = safeIntent.getBooleanExtra("is_video", false)
+        val ringtone = safeIntent.getStringExtra("ringtone") ?: "家族ベル"
+        safeIntent.removeExtra("incoming_call_action")
 
         if (action == "accept") {{
             CallAudioHelper.dismissIncomingCallPopup(this)
@@ -594,7 +562,7 @@ class MainActivity : FlutterFragmentActivity() {{
                         try {{
                             startActivity(
                                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {{
-                                    data = Uri.parse("package:$packageName")
+                                    data = Uri.parse("package:${{packageName}}")
                                 }}
                             )
                         }} catch (_: Throwable) {{
@@ -606,8 +574,8 @@ class MainActivity : FlutterFragmentActivity() {{
                     try {{
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {{
                             startActivity(
-                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {{
-                                    data = Uri.parse("package:$packageName")
+                                Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT").apply {{
+                                    data = Uri.parse("package:${{packageName}}")
                                 }}
                             )
                         }} else {{
@@ -701,7 +669,7 @@ class MainActivity : FlutterFragmentActivity() {{
 }}
 """
         kt.write_text(main_kt, encoding="utf-8")
-        print(f"[patch] Installed native call popup, audio & FCM service ({pkg_name})")
+        print(f"[patch] Installed pure-SDK native call popup & audio helpers ({pkg_name})")
 
     for jv in src_main.rglob("MainActivity.java"):
         txt = jv.read_text(encoding="utf-8", errors="ignore")
@@ -841,12 +809,6 @@ if manifest.exists():
         mtxt = mtxt.replace(
             "</application>",
             '        <service\n            android:name=".CallKeepAliveService"\n            android:exported="false"\n            android:stopWithTask="false"\n            android:foregroundServiceType="remoteMessaging" />\n        <receiver\n            android:name=".IncomingCallActionReceiver"\n            android:exported="false" />\n    </application>',
-            1,
-        )
-    if "TsunagaruFcmService" not in mtxt and "</application>" in mtxt:
-        mtxt = mtxt.replace(
-            "</application>",
-            '        <service\n            android:name=".TsunagaruFcmService"\n            android:exported="false">\n            <intent-filter android:priority="1000">\n                <action android:name="com.google.firebase.MESSAGING_EVENT" />\n            </intent-filter>\n        </service>\n    </application>',
             1,
         )
 
