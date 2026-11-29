@@ -3,15 +3,49 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'native_call_bridge.dart';
+
 class WebRtcCallService {
   RTCPeerConnection? _pc;
   MediaStream? _localStream;
   MediaStream? _remoteStream;
-  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _docSub;
+  StreamSubscription<DocumentSnapshot>>? _docSub;
   final Set<String> _addedCandidates = <String>{};
+  final List> _pendingCandidates =
+      >[];
   bool _remoteDescSet = false;
+  bool _applyingRemoteDesc = false;
   bool _answerCreated = false;
   bool _disposed = false;
+  bool _remoteEndedNotified = false;
+
+  Future<void> _flushPendingCandidates() async {
+    if (_disposed || _pc == null || !_remoteDescSet) return;
+    final items = List>.from(_pendingCandidates);
+    _pendingCandidates.clear();
+    for (final item in items) {
+      if (_disposed || _pc == null) return;
+      final candStr = item['candidate']?.toString() ?? '';
+      if (candStr.isEmpty || !_addedCandidates.add(candStr)) continue;
+      try {
+        await _pc!.addCandidate(
+          RTCIceCandidate(
+            candStr,
+            item['sdpMid']?.toString(),
+            item['sdpMLineIndex'] is int ? item['sdpMLineIndex'] as int : 0,
+          ),
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _activateCallAudio() async {
+    if (_disposed) return;
+    await NativeCallBridge.setCallAudioMode(inCall: true, speakerOn: true);
+    try {
+      await Helper.setSpeakerphoneOn(true);
+    } catch (_) {}
+  }
 
   Future<void> start({
     required String callId,
@@ -19,9 +53,13 @@ class WebRtcCallService {
     required bool video,
     required bool micOn,
     required void Function(String status) onStatus,
+    void Function()? onRemoteEnded,
   }) async {
     try {
       onStatus('マイク・音声接続を準備中...');
+      await NativeCallBridge.stopRingtone();
+      await _activateCallAudio();
+
       _localStream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
         'audio': <String, dynamic>{
           'echoCancellation': true,
@@ -36,9 +74,11 @@ class WebRtcCallService {
 
       final config = <String, dynamic>{
         'sdpSemantics': 'unified-plan',
-        'iceServers': <Map<String, dynamic>>[
+        'iceServers': >[
           <String, dynamic>{'urls': 'stun:stun.l.google.com:19302'},
           <String, dynamic>{'urls': 'stun:stun1.l.google.com:19302'},
+          <String, dynamic>{'urls': 'stun:stun2.l.google.com:19302'},
+          <String, dynamic>{'urls': 'stun:stun3.l.google.com:19302'},
         ],
       };
 
@@ -54,30 +94,40 @@ class WebRtcCallService {
           for (final t in _remoteStream!.getAudioTracks()) {
             t.enabled = true;
           }
-        } else if (event.track.kind == 'audio') {
+        }
+        if (event.track.kind == 'audio') {
           event.track.enabled = true;
         }
-        Helper.setSpeakerphoneOn(true);
+        unawaited(_activateCallAudio());
+      };
+
+      _pc!.onAddStream = (MediaStream stream) {
+        if (_disposed) return;
+        _remoteStream = stream;
+        for (final t in stream.getAudioTracks()) {
+          t.enabled = true;
+        }
+        unawaited(_activateCallAudio());
       };
 
       _pc!.onIceConnectionState = (RTCIceConnectionState state) {
         if (_disposed) return;
         if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
             state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
-          Helper.setSpeakerphoneOn(true);
+          unawaited(_activateCallAudio());
           onStatus('通話中（音声接続完了）');
         } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
-          onStatus('音声接続に失敗しました');
+          onStatus('音声接続に失敗しました（通信環境を確認してください）');
         }
       };
 
       _pc!.onConnectionState = (RTCPeerConnectionState state) {
         if (_disposed) return;
         if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-          Helper.setSpeakerphoneOn(true);
+          unawaited(_activateCallAudio());
           onStatus('通話中（音声接続完了）');
         } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-          onStatus('音声接続に失敗しました');
+          onStatus('音声接続に失敗しました（通信環境を確認してください）');
         }
       };
 
@@ -88,7 +138,7 @@ class WebRtcCallService {
       _pc!.onIceCandidate = (RTCIceCandidate cand) {
         if (cand.candidate == null || _disposed) return;
         callDoc.set(<String, dynamic>{
-          myCandField: FieldValue.arrayUnion(<Map<String, dynamic>>[
+          myCandField: FieldValue.arrayUnion(>[
             <String, dynamic>{
               'candidate': cand.candidate,
               'sdpMid': cand.sdpMid,
@@ -117,49 +167,81 @@ class WebRtcCallService {
         final data = snap.data();
         if (data == null) return;
 
-        if (!isCaller && !_answerCreated && data['offer'] is Map) {
-          _answerCreated = true;
-          final offerMap = Map<String, dynamic>.from(data['offer'] as Map);
-          await _pc!.setRemoteDescription(
-            RTCSessionDescription(
-              offerMap['sdp']?.toString(),
-              offerMap['type']?.toString(),
-            ),
-          );
-          _remoteDescSet = true;
-          final answer = await _pc!.createAnswer(<String, dynamic>{
-            'offerToReceiveAudio': 1,
-            'offerToReceiveVideo': video ? 1 : 0,
-          });
-          await _pc!.setLocalDescription(answer);
-          await callDoc.set(<String, dynamic>{
-            'answer': <String, dynamic>{'sdp': answer.sdp, 'type': answer.type},
-          }, SetOptions(merge: true));
+        final status = (data['status'] ?? '').toString();
+        if (status == 'ended' || status == 'rejected') {
+          if (!_remoteEndedNotified) {
+            _remoteEndedNotified = true;
+            onStatus(status == 'rejected' ? '相手が着信を拒否しました' : '通話が終了しました');
+            onRemoteEnded?.call();
+          }
+          return;
         }
 
-        if (isCaller && !_remoteDescSet && data['answer'] is Map) {
-          final ansMap = Map<String, dynamic>.from(data['answer'] as Map);
-          await _pc!.setRemoteDescription(
-            RTCSessionDescription(
-              ansMap['sdp']?.toString(),
-              ansMap['type']?.toString(),
-            ),
-          );
-          _remoteDescSet = true;
-        }
-
-        if (_remoteDescSet && data[peerCandField] is List) {
-          for (final item in data[peerCandField] as List) {
-            if (item is! Map) continue;
-            final candStr = item['candidate']?.toString() ?? '';
-            if (candStr.isEmpty || !_addedCandidates.add(candStr)) continue;
-            await _pc!.addCandidate(
-              RTCIceCandidate(
-                candStr,
-                item['sdpMid']?.toString(),
-                item['sdpMLineIndex'] is int ? item['sdpMLineIndex'] as int : 0,
+        try {
+          if (!isCaller && !_answerCreated && data['offer'] is Map) {
+            _answerCreated = true;
+            _applyingRemoteDesc = true;
+            final offerMap = Map<String, dynamic>.from(data['offer'] as Map);
+            await _pc!.setRemoteDescription(
+              RTCSessionDescription(
+                offerMap['sdp']?.toString(),
+                offerMap['type']?.toString(),
               ),
             );
+            _remoteDescSet = true;
+            _applyingRemoteDesc = false;
+            final answer = await _pc!.createAnswer(<String, dynamic>{
+              'offerToReceiveAudio': 1,
+              'offerToReceiveVideo': video ? 1 : 0,
+            });
+            await _pc!.setLocalDescription(answer);
+            await callDoc.set(<String, dynamic>{
+              'answer': <String, dynamic>{'sdp': answer.sdp, 'type': answer.type},
+            }, SetOptions(merge: true));
+            await _flushPendingCandidates();
+          }
+
+          if (isCaller &&
+              !_remoteDescSet &&
+              !_applyingRemoteDesc &&
+              data['answer'] is Map) {
+            _applyingRemoteDesc = true;
+            final ansMap = Map<String, dynamic>.from(data['answer'] as Map);
+            await _pc!.setRemoteDescription(
+              RTCSessionDescription(
+                ansMap['sdp']?.toString(),
+                ansMap['type']?.toString(),
+              ),
+            );
+            _remoteDescSet = true;
+            _applyingRemoteDesc = false;
+            onStatus('音声経路を確立中...');
+            await _flushPendingCandidates();
+          }
+
+          if (data[peerCandField] is List) {
+            for (final item in data[peerCandField] as List) {
+              if (item is! Map) continue;
+              final map = Map<String, dynamic>.from(item);
+              if (!_remoteDescSet) {
+                _pendingCandidates.add(map);
+              } else {
+                final candStr = map['candidate']?.toString() ?? '';
+                if (candStr.isEmpty || !_addedCandidates.add(candStr)) continue;
+                await _pc!.addCandidate(
+                  RTCIceCandidate(
+                    candStr,
+                    map['sdpMid']?.toString(),
+                    map['sdpMLineIndex'] is int ? map['sdpMLineIndex'] as int : 0,
+                  ),
+                );
+              }
+            }
+          }
+        } catch (e) {
+          _applyingRemoteDesc = false;
+          if (!_disposed) {
+            onStatus('音声接続エラー: $e');
           }
         }
       });
@@ -185,6 +267,7 @@ class WebRtcCallService {
     try {
       await Helper.setSpeakerphoneOn(false);
     } catch (_) {}
+    await NativeCallBridge.setCallAudioMode(inCall: false, speakerOn: false);
     if (_remoteStream != null) {
       for (final track in _remoteStream!.getTracks()) {
         track.stop();

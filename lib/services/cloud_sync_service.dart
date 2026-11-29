@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -21,7 +22,7 @@ final FlutterLocalNotificationsPlugin localNotificationsPlugin =
  
 String ringtoneChannelId(String ringtone) {
   final idx = ringtoneOptions.indexOf(ringtone);
-  return 'tsunagaru_call_ch_${idx >= 0 ? idx : 0}';
+  return 'tsunagaru_call_ring_v2_${idx >= 0 ? idx : 0}';
 }
  
 @pragma('vm:entry-point')
@@ -124,11 +125,13 @@ class CloudSyncService {
         for (var i = 0; i < ringtoneOptions.length; i++) {
           await androidPlugin.createNotificationChannel(
             AndroidNotificationChannel(
-              'tsunagaru_call_ch_$i',
+              'tsunagaru_call_ring_v2_$i',
               '着信通知（${ringtoneOptions[i]}）',
               description: 'アプリ終了時にも着信画面・着信音を表示するチャンネル',
               importance: Importance.max,
               playSound: true,
+              enableVibration: true,
+              audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
             ),
           );
         }
@@ -173,6 +176,10 @@ class CloudSyncService {
         ongoing: true,
         autoCancel: true,
         playSound: true,
+        enableVibration: true,
+        visibility: NotificationVisibility.public,
+        audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
+        additionalFlags: Int32List.fromList(<int>[4]),
       ),
     );
     await localNotificationsPlugin.show(
@@ -436,7 +443,6 @@ class CloudSyncService {
   }) async {
     if (!isReady || uid == null) return;
     try {
-      await syncGroupToCloud(group);
       await FirebaseFirestore.instance
           .collection('calls')
           .doc(callId)
@@ -450,7 +456,8 @@ class CloudSyncService {
         'ringtone': group.ringtone,
         'status': 'ringing',
         'createdAt': FieldValue.serverTimestamp(),
-      });
+      }, SetOptions(merge: true));
+      unawaited(syncGroupToCloud(group));
     } catch (e, s) {
       ErrorGuard.record('着信シグナル送信エラー: $e', s);
     }

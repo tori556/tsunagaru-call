@@ -7,6 +7,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import '../models.dart';
 import '../services/core_services.dart';
 import '../services/webrtc_call_service.dart';
+import '../services/native_call_bridge.dart';
 import '../store/app_store.dart';
  
 class IncomingCallScreen extends StatelessWidget {
@@ -143,6 +144,7 @@ class _CallScreenState extends State<CallScreen> {
   bool _connecting = false;
   late final String _activeCallId;
   String _status = '通話準備中...';
+  bool _closing = false;
  
   @override
   void initState() {
@@ -151,19 +153,28 @@ class _CallScreenState extends State<CallScreen> {
     _noiseCancel = widget.store.noiseCancellationEnabled;
     _activeCallId =
         widget.callId ?? 'call_${DateTime.now().millisecondsSinceEpoch}';
-    if (widget.callId == null) {
-      unawaited(
-        widget.store.cloud.createCallSignal(
-          callId: _activeCallId,
-          group: widget.group,
-          callerName: widget.store.myName,
-          isVideo: widget.initialVideo,
-        ),
-      );
-    }
-    _connectCall();
+    unawaited(NativeCallBridge.stopRingtone());
+    unawaited(_startCallFlow());
   }
  
+  void _handleRemoteEnded() {
+    if (_closing || !mounted) return;
+    _closing = true;
+    Navigator.of(context).maybePop();
+  }
+
+  Future<void> _startCallFlow() async {
+    if (widget.callId == null) {
+      await widget.store.cloud.createCallSignal(
+        callId: _activeCallId,
+        group: widget.group,
+        callerName: widget.store.myName,
+        isVideo: widget.initialVideo,
+      );
+    }
+    await _connectCall();
+  }
+
   Future<void> _connectCall() async {
     final url = widget.store.liveKitUrl.trim();
     final token = widget.store.liveKitToken.trim();
@@ -176,6 +187,7 @@ class _CallScreenState extends State<CallScreen> {
         onStatus: (String s) {
           if (mounted) setState(() => _status = s);
         },
+        onRemoteEnded: _handleRemoteEnded,
       );
       return;
     }
@@ -230,6 +242,7 @@ class _CallScreenState extends State<CallScreen> {
  
   Future<void> _toggleMic() async {
     setState(() => _micOn = !_micOn);
+    _webrtc.setMicEnabled(_micOn);
     try {
       await _room?.localParticipant?.setMicrophoneEnabled(_micOn);
     } catch (e, s) {

@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import '../services/native_call_bridge.dart';
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'dart:convert';
@@ -89,6 +90,9 @@ class AppStore extends ChangeNotifier {
     };
  
     await cloud.init(inviteId: myInviteId, displayName: myName);
+    if (cloud.isReady) {
+      unawaited(NativeCallBridge.startKeepAlive());
+    }
     if (cloud.isReady) {
       _startCloudListeners();
       _startPresenceHeartbeat();
@@ -858,21 +862,20 @@ class AppStore extends ChangeNotifier {
       sentAtEpochMs: DateTime.now().millisecondsSinceEpoch,
     );
     activeIncomingCall = payload;
-    unawaited(CloudSyncService.showIncomingCallNotification(payload));
+    _startRingingFeedback(payload);
     notifyListeners();
   }
  
   void _startRingingFeedback(IncomingCallPayload payload) {
     _stopRingingFeedback();
     unawaited(CloudSyncService.showIncomingCallNotification(payload));
-    SystemSound.play(SystemSoundType.alert);
+    unawaited(NativeCallBridge.startRingtone());
     HapticFeedback.vibrate();
-    _ringTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+    _ringTimer = Timer.periodic(const Duration(seconds: 4), (_) {
       if (activeIncomingCall == null) {
         _stopRingingFeedback();
         return;
       }
-      SystemSound.play(SystemSoundType.alert);
       HapticFeedback.vibrate();
     });
   }
@@ -880,6 +883,7 @@ class AppStore extends ChangeNotifier {
   void _stopRingingFeedback() {
     _ringTimer?.cancel();
     _ringTimer = null;
+    unawaited(NativeCallBridge.stopRingtone());
   }
 
   void clearIncomingCall({required String status}) {

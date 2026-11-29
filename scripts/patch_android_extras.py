@@ -7,14 +7,309 @@ src_main = Path("android/app/src/main")
 if src_main.exists():
     for kt in src_main.rglob("MainActivity.kt"):
         txt = kt.read_text(encoding="utf-8", errors="ignore")
-        orig = txt
-        txt = txt.replace(
-            "io.flutter.embedding.android.FlutterActivity",
-            "io.flutter.embedding.android.FlutterFragmentActivity",
-        )
-        txt = re.sub(r":\s*FlutterActivity\s*\(\s*\)", ": FlutterFragmentActivity()", txt)
-        if txt != orig:
-            kt.write_text(txt, encoding="utf-8")
+        m_pkg = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", txt, re.M)
+        pkg_name = m_pkg.group(1) if m_pkg else "jp.tsunagarucall.tsunagaru_call"
+
+        keep_alive_kt = f"""package {pkg_name}
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+
+class CallKeepAliveService : Service() {{
+    companion object {{
+        private const val CHANNEL_ID = "tsunagaru_keepalive_ch"
+        private const val NOTIF_ID = 41091
+    }}
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {{
+        try {{
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "着信待機サービス",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {{
+                    description = "画面消灯中も着信を受け取るための待機通知"
+                    setSound(null, null)
+                    enableVibration(false)
+                }}
+                nm.createNotificationChannel(ch)
+            }}
+            val launchIntent = Intent(this, MainActivity::class.java).apply {{
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }}
+            val pi = PendingIntent.getActivity(
+                this,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                Notification.Builder(this, CHANNEL_ID)
+            }} else {{
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }}
+            val notif = builder
+                .setContentTitle("trancefer 着信待機中")
+                .setContentText("画面消灯中も着信を受け取れます")
+                .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .build()
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {{
+                startForeground(
+                    NOTIF_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            }} else {{
+                startForeground(NOTIF_ID, notif)
+            }}
+        }} catch (_: Throwable) {{
+        }}
+        return START_STICKY
+    }}
+}}
+"""
+        (kt.parent / "CallKeepAliveService.kt").write_text(keep_alive_kt, encoding="utf-8")
+
+        main_kt = f"""package {pkg_name}
+
+import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.Ringtone
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterFragmentActivity() {{
+    private val channelName = "jp.tsunagarucall.tsunagaru_call/call_native"
+    private var activeRingtone: Ringtone? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var ringLoopRunnable: Runnable? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {{
+        super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {{
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }}
+    }}
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+            .setMethodCallHandler {{ call, result ->
+                when (call.method) {{
+                    "startKeepAlive" -> {{
+                        startKeepAliveService()
+                        result.success(null)
+                    }}
+                    "stopKeepAlive" -> {{
+                        stopKeepAliveService()
+                        result.success(null)
+                    }}
+                    "startRingtone" -> {{
+                        startRingtoneAndWake()
+                        result.success(null)
+                    }}
+                    "stopRingtone" -> {{
+                        stopRingtone()
+                        result.success(null)
+                    }}
+                    "setCallAudioMode" -> {{
+                        val inCall = call.argument<Boolean>("inCall") ?: false
+                        val speakerOn = call.argument<Boolean>("speakerOn") ?: true
+                        setCallAudioMode(inCall, speakerOn)
+                        result.success(null)
+                    }}
+                    else -> result.notImplemented()
+                }}
+            }}
+    }}
+
+    private fun startKeepAliveService() {{
+        try {{
+            val intent = Intent(this, CallKeepAliveService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                startForegroundService(intent)
+            }} else {{
+                startService(intent)
+            }}
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
+    private fun stopKeepAliveService() {{
+        try {{
+            stopService(Intent(this, CallKeepAliveService::class.java))
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
+    private fun getVibrator(): Vibrator? {{
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {{
+            val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            vm?.defaultVibrator
+        }} else {{
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }}
+    }}
+
+    private fun startRingtoneAndWake() {{
+        stopRingtone()
+        try {{
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {{
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            }}
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null) {{
+                @Suppress("DEPRECATION")
+                val wl = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "tsunagaru:incoming_call_wake"
+                )
+                wl.setReferenceCounted(false)
+                wl.acquire(15_000L)
+                screenWakeLock = wl
+            }}
+        }} catch (_: Throwable) {{
+        }}
+
+        try {{
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val rt = RingtoneManager.getRingtone(applicationContext, uri)
+            if (rt != null) {{
+                rt.audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {{
+                    rt.isLooping = true
+                }}
+                rt.play()
+                activeRingtone = rt
+                val loop = object : Runnable {{
+                    override fun run() {{
+                        val current = activeRingtone ?: return
+                        try {{
+                            if (!current.isPlaying) {{
+                                current.play()
+                            }}
+                        }} catch (_: Throwable) {{
+                        }}
+                        mainHandler.postDelayed(this, 3000L)
+                    }}
+                }}
+                ringLoopRunnable = loop
+                mainHandler.postDelayed(loop, 3000L)
+            }}
+        }} catch (_: Throwable) {{
+        }}
+
+        try {{
+            val vib = getVibrator()
+            if (vib != null && vib.hasVibrator()) {{
+                val timings = longArrayOf(0L, 600L, 600L, 600L, 1200L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                    vib.vibrate(VibrationEffect.createWaveform(timings, 0))
+                }} else {{
+                    @Suppress("DEPRECATION")
+                    vib.vibrate(timings, 0)
+                }}
+            }}
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
+    private fun stopRingtone() {{
+        ringLoopRunnable?.let {{ mainHandler.removeCallbacks(it) }}
+        ringLoopRunnable = null
+        try {{
+            activeRingtone?.stop()
+        }} catch (_: Throwable) {{
+        }}
+        activeRingtone = null
+        try {{
+            getVibrator()?.cancel()
+        }} catch (_: Throwable) {{
+        }}
+        try {{
+            screenWakeLock?.let {{ if (it.isHeld) it.release() }}
+        }} catch (_: Throwable) {{
+        }}
+        screenWakeLock = null
+    }}
+
+    private fun setCallAudioMode(inCall: Boolean, speakerOn: Boolean) {{
+        try {{
+            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (inCall) {{
+                stopRingtone()
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {{
+                    val targetType = if (speakerOn) {{
+                        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }} else {{
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                    }}
+                    val device = am.availableCommunicationDevices.firstOrNull {{ it.type == targetType }}
+                    if (device != null) {{
+                        am.setCommunicationDevice(device)
+                    }}
+                }} else {{
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = speakerOn
+                }}
+            }} else {{
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {{
+                    am.clearCommunicationDevice()
+                }} else {{
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }}
+                am.mode = AudioManager.MODE_NORMAL
+            }}
+        }} catch (_: Throwable) {{
+        }}
+    }}
+
+    override fun onDestroy() {{
+        stopRingtone()
+        super.onDestroy()
+    }}
+}}
+"""
+        kt.write_text(main_kt, encoding="utf-8")
+        print(f"[patch] Installed native MainActivity.kt and CallKeepAliveService.kt ({pkg_name})")
 
     for jv in src_main.rglob("MainActivity.java"):
         txt = jv.read_text(encoding="utf-8", errors="ignore")
@@ -83,6 +378,7 @@ if manifest.exists():
         ("android.permission.FOREGROUND_SERVICE", ""),
         ("android.permission.FOREGROUND_SERVICE_MICROPHONE", ""),
         ("android.permission.FOREGROUND_SERVICE_PHONE_CALL", ""),
+        ("android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING", ""),
         ("android.permission.WAKE_LOCK", ""),
         ("android.permission.VIBRATE", ""),
         ("android.permission.READ_MEDIA_IMAGES", ""),
@@ -148,6 +444,13 @@ if manifest.exists():
     if app_hits != 1:
         print("[error] Could not locate <application> tag in AndroidManifest.xml", file=sys.stderr)
         sys.exit(1)
+
+    if "CallKeepAliveService" not in mtxt and "</application>" in mtxt:
+        mtxt = mtxt.replace(
+            "</application>",
+            '        <service\n            android:name=".CallKeepAliveService"\n            android:exported="false"\n            android:foregroundServiceType="remoteMessaging" />\n    </application>',
+            1,
+        )
 
     if mtxt != orig_m:
         manifest.write_text(mtxt, encoding="utf-8")
