@@ -74,6 +74,7 @@ class CloudSyncService {
   void Function(String url, String secret)? onSharedPushConfigChanged;
   bool sharedPushConfigSynced = false;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _sharedConfigSub;
+  StreamSubscription<String>? _tokenRefreshSub;
  
   Future<void> init({
     required String inviteId,
@@ -117,6 +118,8 @@ class CloudSyncService {
       isReady = true;
       unawaited(fetchSharedPushConfig());
       _startListeningSharedPushConfig();
+      unawaited(syncMyFcmTokenToAllGroups());
+      _startTokenRefreshAutoSync();
       statusLabel = 'Firebase 双方向クラウド同期有効';
  
       await syncUserProfile(inviteId: inviteId, displayName: displayName);
@@ -931,6 +934,53 @@ class CloudSyncService {
       ErrorGuard.record('共有プッシュ設定の配信エラー: $e', s);
       return false;
     }
+  }
+
+
+  Future<void> syncMyFcmTokenToAllGroups() async {
+    if (!isReady || uid == null) return;
+    try {
+      var token = (fcmToken ?? '').trim();
+      if (token.isEmpty) {
+        token = (await FirebaseMessaging.instance.getToken() ?? '').trim();
+        if (token.isNotEmpty) {
+          fcmToken = token;
+        }
+      }
+      if (token.isEmpty) return;
+
+      final fs = FirebaseFirestore.instance;
+      await fs.collection('users').doc(uid).set(<String, dynamic>{
+        'fcmTokens': FieldValue.arrayUnion(<String>[token]),
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+
+      final groupsSnap = await fs
+          .collection('groups')
+          .where('memberIds', arrayContains: uid)
+          .get();
+      for (final doc in groupsSnap.docs) {
+        await doc.reference.set(<String, dynamic>{
+          'memberFcmTokens': <String, dynamic>{uid!: token},
+        }, SetOptions(merge: true));
+      }
+    } catch (e, s) {
+      ErrorGuard.record('全グループFCM自動同期エラー: $e', s);
+    }
+  }
+
+  void _startTokenRefreshAutoSync() {
+    if (!isReady) return;
+    _tokenRefreshSub?.cancel();
+    _tokenRefreshSub = FirebaseMessaging.instance.onTokenRefresh.listen(
+      (String newToken) {
+        final clean = newToken.trim();
+        if (clean.isEmpty) return;
+        fcmToken = clean;
+        unawaited(syncMyFcmTokenToAllGroups());
+      },
+      onError: (_) {},
+    );
   }
 
 }

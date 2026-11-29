@@ -46,8 +46,8 @@ class _PeerSession {
   String? lastAnswerSdp;
   int lastReofferReqMs = 0;
   final Set<String> addedCandidates = <String>{};
-  final List> pendingCandidates =
-      >[];
+  final List<Map<String, dynamic>> pendingCandidates =
+      <Map<String, dynamic>>[];
 }
 
 class WebRtcCallService {
@@ -58,7 +58,7 @@ class WebRtcCallService {
   bool hasLocalVideo = false;
 
   final Map<String, _PeerSession> _peers = <String, _PeerSession>{};
-  StreamSubscription<DocumentSnapshot>>? _callDocSub;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _callDocSub;
 
   String _callId = '';
   String _myPeerId = '';
@@ -75,8 +75,9 @@ class WebRtcCallService {
   void Function()? _onRemoteEnded;
   void Function()? _onMediaChanged;
 
-  RTCVideoRenderer get remoteRenderer =>
-      _peers.values.isNotEmpty ? _peers.values.first.renderer : _fallbackRemoteRenderer;
+  RTCVideoRenderer get remoteRenderer => _peers.values.isNotEmpty
+      ? _peers.values.first.renderer
+      : _fallbackRemoteRenderer;
 
   bool get hasRemoteVideo => _peers.values.any((_PeerSession s) => s.hasVideo);
 
@@ -287,7 +288,7 @@ class WebRtcCallService {
     _emitStatus();
 
     _callDocSub = callRef.snapshots().listen(
-      (DocumentSnapshot> snap) {
+      (DocumentSnapshot<Map<String, dynamic>> snap) {
         if (_disposed || !snap.exists) return;
         final data = snap.data();
         if (data == null) return;
@@ -437,7 +438,7 @@ class WebRtcCallService {
       }
 
       final config = <String, dynamic>{
-        'iceServers': >[
+        'iceServers': <Map<String, dynamic>>[
           <String, dynamic>{
             'urls': <String>[
               'stun:stun.l.google.com:19302',
@@ -470,7 +471,7 @@ class WebRtcCallService {
             <String, dynamic>{
               'mesh': <String, dynamic>{
                 pairId: <String, dynamic>{
-                  'ice_$_myPeerId': FieldValue.arrayUnion(>[
+                  'ice_$_myPeerId': FieldValue.arrayUnion(<Map<String, dynamic>>[
                     <String, dynamic>{
                       'candidate': cand.candidate,
                       'sdpMid': cand.sdpMid ?? '',
@@ -527,7 +528,6 @@ class WebRtcCallService {
         await _createAndSendOffer(session);
       }
 
-      // すでに届いている Offer / Answer / ICE を即座に処理
       final rawMesh = _lastCallData['mesh'];
       if (rawMesh is Map && rawMesh[pairId] is Map) {
         await _handleConnectionUpdate(
@@ -718,7 +718,7 @@ class WebRtcCallService {
   }
 
   Future<void> _flushPendingCandidates(_PeerSession session) async {
-    final items = List>.from(session.pendingCandidates);
+    final items = List<Map<String, dynamic>>.from(session.pendingCandidates);
     session.pendingCandidates.clear();
     for (final item in items) {
       await _addIceCandidate(session, item);
@@ -778,7 +778,9 @@ class WebRtcCallService {
           final rawParticipants = _lastCallData['participants'];
           if (rawParticipants is Map) {
             rawParticipants.forEach((dynamic k, dynamic v) {
-              if (k.toString() != _myPeerId && v is Map && v['active'] == true) {
+              if (k.toString() != _myPeerId &&
+                  v is Map &&
+                  v['active'] == true) {
                 othersActive = true;
               }
             });
