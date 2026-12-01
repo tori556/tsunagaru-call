@@ -21,15 +21,34 @@ class LockOverlayScreen extends StatefulWidget {
 
 class _LockOverlayScreenState extends State<LockOverlayScreen> {
   final TextEditingController _pinCtrl = TextEditingController();
+  final TextEditingController _confirmPinCtrl = TextEditingController();
   int _failCount = 0;
   int _cooldownSec = 0;
   Timer? _cooldownTimer;
   String? _errorMsg;
+  bool _loadingAuthState = true;
+  bool _hasPin = false;
+  bool _canDeviceAuth = false;
+  bool _biometricTriedOnce = false;
 
   @override
   void initState() {
     super.initState();
-    if (widget.store.useBiometrics) {
+    unawaited(_initAuthState());
+  }
+
+  Future<void> _initAuthState() async {
+    final hasPin = await AuthLockService.hasPin();
+    final canDevice = await AuthLockService.canUseDeviceAuth() ||
+        await AuthLockService.canUseBiometrics();
+    if (!mounted) return;
+    setState(() {
+      _hasPin = hasPin;
+      _canDeviceAuth = canDevice;
+      _loadingAuthState = false;
+    });
+    if (widget.store.useBiometrics && canDevice && !_biometricTriedOnce) {
+      _biometricTriedOnce = true;
       WidgetsBinding.instance.addPostFrameCallback((_) => _tryBiometric());
     }
   }
@@ -44,7 +63,12 @@ class _LockOverlayScreenState extends State<LockOverlayScreen> {
 
   Future<void> _verifyPin() async {
     if (_cooldownSec > 0) return;
-    final ok = await AuthLockService.verifyPin(_pinCtrl.text.trim());
+    final input = _pinCtrl.text.trim();
+    if (input.isEmpty) {
+      setState(() => _errorMsg = 'パスワードを入力してください');
+      return;
+    }
+    final ok = await AuthLockService.verifyPin(input);
     if (!mounted) return;
     if (ok) {
       _pinCtrl.clear();
@@ -56,18 +80,36 @@ class _LockOverlayScreenState extends State<LockOverlayScreen> {
         _failCount = 0;
         _startCooldown(30);
       } else {
-        setState(() => _errorMsg = '暗証番号が違います（$_failCount/5回失敗）');
+        setState(() => _errorMsg = 'パスワードが違います（$_failCount/5回失敗）');
       }
     }
+  }
+
+  Future<void> _setupNewPinAndUnlock() async {
+    final p1 = _pinCtrl.text.trim();
+    final p2 = _confirmPinCtrl.text.trim();
+    if (p1.length < 4) {
+      setState(() => _errorMsg = 'パスワードは4文字以上で設定してください');
+      return;
+    }
+    if (p1 != p2) {
+      setState(() => _errorMsg = '確認用パスワードが一致しません');
+      return;
+    }
+    await AuthLockService.savePin(p1);
+    if (!mounted) return;
+    _pinCtrl.clear();
+    _confirmPinCtrl.clear();
+    widget.store.unlockApp();
   }
 
   Future<void> _confirmForgotPin() async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (BuildContext dc) => AlertDialog(
-        title: const Text('暗証番号を忘れた場合'),
+        title: const Text('パスワードを忘れた場合'),
         content: const Text(
-          '端末の生体認証（または確認操作）を行ったうえで、アプリロック設定を初期化します。\n'
+          '端末の生体認証・画面ロック確認を行ったうえで、アプリロック設定を初期化します。\n'
           'トーク履歴やグループ設定はそのまま保持されます。\n\nロックを初期化しますか？',
         ),
         actions: <Widget>[
@@ -84,11 +126,11 @@ class _LockOverlayScreenState extends State<LockOverlayScreen> {
     );
     if (ok != true || !mounted) return;
 
-    if (await AuthLockService.canUseBiometrics()) {
+    if (_canDeviceAuth) {
       final bioOk = await AuthLockService.authenticateBiometric();
       if (!bioOk) {
         if (mounted) {
-          setState(() => _errorMsg = '初期化には端末の生体認証確認が必要です');
+          setState(() => _errorMsg = '初期化には端末の生体認証または画面ロック確認が必要です');
         }
         return;
       }
@@ -126,6 +168,7 @@ class _LockOverlayScreenState extends State<LockOverlayScreen> {
   void dispose() {
     _cooldownTimer?.cancel();
     _pinCtrl.dispose();
+    _confirmPinCtrl.dispose();
     super.dispose();
   }
 
@@ -145,43 +188,124 @@ class _LockOverlayScreenState extends State<LockOverlayScreen> {
                   'trancefer ロック中',
                   style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
                 ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: _pinCtrl,
-                  obscureText: true,
-                  keyboardType: TextInputType.number,
-                  enabled: _cooldownSec == 0,
-                  decoration: const InputDecoration(
-                    labelText: '暗証番号 / パスワードを入力',
-                    border: OutlineInputBorder(),
+                const SizedBox(height: 8),
+                if (_loadingAuthState)
+                  const Padding(
+                    padding: EdgeInsets.all(20),
+                    child: CircularProgressIndicator(),
+                  )
+                else if (_hasPin) ...<Widget>[
+                  const Text(
+                    'パスワード、または指紋・顔認証でロックを解除してください',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, color: Colors.black54),
                   ),
-                  onSubmitted: (_) => _verifyPin(),
-                ),
-                if (_errorMsg != null) ...<Widget>[
-                  const SizedBox(height: 8),
-                  Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
-                ],
-                const SizedBox(height: 14),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: _cooldownSec == 0 ? _verifyPin : null,
-                    child: const Text('ロック解除'),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _pinCtrl,
+                    obscureText: true,
+                    keyboardType: TextInputType.visiblePassword,
+                    enabled: _cooldownSec == 0,
+                    decoration: const InputDecoration(
+                      labelText: 'パスワード / 暗証番号を入力',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _verifyPin(),
                   ),
-                ),
-                if (widget.store.useBiometrics) ...<Widget>[
+                  if (_errorMsg != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
+                  ],
+                  const SizedBox(height: 14),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: _cooldownSec == 0 ? _verifyPin : null,
+                      child: const Text('パスワードで解除'),
+                    ),
+                  ),
+                  if (widget.store.useBiometrics && _canDeviceAuth) ...<Widget>[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        onPressed: _cooldownSec == 0 ? _tryBiometric : null,
+                        icon: const Icon(Icons.fingerprint),
+                        label: const Text('指紋・顔認証 / 端末ロックで解除'),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  TextButton(
+                    onPressed: _cooldownSec == 0 ? _confirmForgotPin : null,
+                    child: const Text('パスワードを忘れた場合'),
+                  ),
+                ] else ...<Widget>[
+                  Text(
+                    _canDeviceAuth
+                        ? '指紋・顔認証（端末ロック）でそのまま開くか、アプリ専用パスワードを設定してください'
+                        : '起動時の保護のため、アプリ用パスワード（4文字以上）を設定してください',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 13, color: Colors.black54),
+                  ),
+                  if (_canDeviceAuth) ...<Widget>[
+                    const SizedBox(height: 16),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: _tryBiometric,
+                        icon: const Icon(Icons.fingerprint),
+                        label: const Text('指紋・顔認証 / 端末ロックで解除'),
+                      ),
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 14),
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(child: Divider()),
+                          Padding(
+                            padding: EdgeInsets.symmetric(horizontal: 10),
+                            child: Text('またはアプリ用パスワードを設定', style: TextStyle(fontSize: 12)),
+                          ),
+                          Expanded(child: Divider()),
+                        ],
+                      ),
+                    ),
+                  ] else
+                    const SizedBox(height: 16),
+                  TextField(
+                    controller: _pinCtrl,
+                    obscureText: true,
+                    keyboardType: TextInputType.visiblePassword,
+                    decoration: const InputDecoration(
+                      labelText: '新しいパスワード（4文字以上）',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
                   const SizedBox(height: 10),
-                  OutlinedButton.icon(
-                    onPressed: _cooldownSec == 0 ? _tryBiometric : null,
-                    icon: const Icon(Icons.fingerprint),
-                    label: const Text('指紋・顔認証で解除'),
+                  TextField(
+                    controller: _confirmPinCtrl,
+                    obscureText: true,
+                    keyboardType: TextInputType.visiblePassword,
+                    decoration: const InputDecoration(
+                      labelText: 'パスワード（確認用）',
+                      border: OutlineInputBorder(),
+                    ),
+                    onSubmitted: (_) => _setupNewPinAndUnlock(),
+                  ),
+                  if (_errorMsg != null) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(_errorMsg!, style: const TextStyle(color: Colors.red)),
+                  ],
+                  const SizedBox(height: 14),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton(
+                      onPressed: _setupNewPinAndUnlock,
+                      child: const Text('パスワードを設定してロック解除'),
+                    ),
                   ),
                 ],
-                const SizedBox(height: 12),
-                TextButton(
-                  onPressed: _cooldownSec == 0 ? _confirmForgotPin : null,
-                  child: const Text('暗証番号を忘れた場合'),
-                ),
               ],
             ),
           ),

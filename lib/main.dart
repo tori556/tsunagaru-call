@@ -175,6 +175,14 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
               child: Stack(
                 children: <Widget>[
                 if (child != null) child,
+                if (_store.lockEnabled && !_store.isUnlocked)
+                  Positioned.fill(
+                    child: Navigator(
+                      onGenerateRoute: (_) => MaterialPageRoute<void>(
+                        builder: (_) => LockOverlayScreen(store: _store),
+                      ),
+                    ),
+                  ),
                 if (call != null)
                   Positioned.fill(
                     child: IncomingCallScreen(
@@ -192,9 +200,7 @@ class _TsunagaruCallAppState extends State<TsunagaruCallApp>
       home: AnimatedBuilder(
         animation: _store,
         builder: (BuildContext context, _) {
-          if (_store.lockEnabled && !_store.isUnlocked) {
-            return LockOverlayScreen(store: _store);
-          }
+          // ロック画面は builder 内の最前面オーバーレイで表示
  
           return MainShell(store: _store);
         },

@@ -624,11 +624,21 @@ class CloudSyncService {
       } else if (rawTs is String) {
         lastSeen = DateTime.tryParse(rawTs);
       }
+      DateTime? typingAt;
+      final rawTypingTs = data['typingAt'];
+      if (rawTypingTs is Timestamp) {
+        typingAt = rawTypingTs.toDate();
+      } else if (data['typingAtMs'] is int && (data['typingAtMs'] as int) > 0) {
+        typingAt = DateTime.fromMillisecondsSinceEpoch(data['typingAtMs'] as int);
+      }
       return <String, dynamic>{
         'online': data['online'] == true,
         'lastSeenAt': lastSeen,
         'showOnlineStatus': privacy['showOnlineStatus'] != false,
         'showLastSeen': privacy['showLastSeen'] != false,
+        'shareTypingStatus': privacy['shareTypingStatus'] != false,
+        'typingGroupId': (data['typingGroupId'] ?? '').toString(),
+        'typingAt': typingAt,
       };
     });
   }
@@ -981,6 +991,100 @@ class CloudSyncService {
       },
       onError: (_) {},
     );
+  }
+
+
+  Future<void> setTypingStatus({
+    required String groupId,
+    required bool typing,
+    required bool shareTyping,
+    required String displayName,
+  }) async {
+    if (!isReady || uid == null || groupId.isEmpty) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final active = typing && shareTyping;
+    try {
+      await FirebaseFirestore.instance.collection('users').doc(uid).set(
+        <String, dynamic>{
+          'typingGroupId': active ? groupId : '',
+          'typingAtMs': active ? nowMs : 0,
+          'typingAt': active ? FieldValue.serverTimestamp() : null,
+          'privacy': <String, dynamic>{
+            'shareTypingStatus': shareTyping,
+          },
+        },
+        SetOptions(merge: true),
+      );
+    } catch (_) {}
+
+    try {
+      await FirebaseFirestore.instance.collection('groups').doc(groupId).set(
+        <String, dynamic>{
+          'typingUsers': <String, dynamic>{
+            uid!: <String, dynamic>{
+              'name': displayName,
+              'typing': active,
+              'updatedAtMs': nowMs,
+              'updatedAt': FieldValue.serverTimestamp(),
+            },
+          },
+        },
+        SetOptions(merge: true),
+      );
+    } catch (_) {}
+  }
+
+  Stream<Map<String, dynamic>> watchGroupTypingAndMembers(String groupId) {
+    if (!isReady || groupId.isEmpty) {
+      return const Stream<Map<String, dynamic>>.empty();
+    }
+    return FirebaseFirestore.instance
+        .collection('groups')
+        .doc(groupId)
+        .snapshots()
+        .map((DocumentSnapshot<Map<String, dynamic>> doc) {
+      final data = doc.data();
+      if (!doc.exists || data == null) {
+        return const <String, dynamic>{
+          'typingNames': <String>[],
+          'memberIds': <String>[],
+        };
+      }
+      final now = DateTime.now();
+      final typingNames = <String>[];
+      final rawTyping = data['typingUsers'];
+      if (rawTyping is Map) {
+        rawTyping.forEach((dynamic k, dynamic v) {
+          final peerId = k.toString();
+          if (peerId.isEmpty || peerId == uid) return;
+          if (v is! Map) return;
+          if (v['typing'] != true) return;
+          DateTime? updatedAt;
+          final rawTs = v['updatedAt'];
+          if (rawTs is Timestamp) {
+            updatedAt = rawTs.toDate();
+          } else if (v['updatedAtMs'] is int && (v['updatedAtMs'] as int) > 0) {
+            updatedAt = DateTime.fromMillisecondsSinceEpoch(v['updatedAtMs'] as int);
+          }
+          if (updatedAt != null && now.difference(updatedAt).inSeconds.abs() <= 20) {
+            final name = (v['name'] ?? '相手').toString().trim();
+            typingNames.add(name.isEmpty ? '相手' : name);
+          }
+        });
+      }
+      final memberIds = <String>[];
+      final rawIds = data['memberIds'];
+      if (rawIds is List) {
+        for (final item in rawIds) {
+          final s = item.toString().trim();
+          if (s.isNotEmpty) memberIds.add(s);
+        }
+      }
+      return <String, dynamic>{
+        'typingNames': typingNames,
+        'memberIds': memberIds,
+      };
+    });
   }
 
 }

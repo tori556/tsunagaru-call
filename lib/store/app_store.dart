@@ -39,10 +39,11 @@ class AppStore extends ChangeNotifier {
   String pushServerUrl = '';
   String pushServerSecret = '';
  
-  bool lockEnabled = false;
+  bool lockEnabled = true;
   bool useBiometrics = true;
-  int lockGraceSeconds = 30;
-  bool isUnlocked = true;
+  int lockGraceSeconds = 5;
+  bool isUnlocked = false;
+  bool _lockDefaultMigratedV2 = false;
   DateTime? lastBackgroundedAt;
  
   List<MemberProfile> contacts = <MemberProfile>[];
@@ -81,6 +82,8 @@ class AppStore extends ChangeNotifier {
     await _load();
     if (lockEnabled) {
       isUnlocked = false;
+    } else {
+      isUnlocked = true;
     }
  
     cloud.onIncomingCall = (IncomingCallPayload payload) {
@@ -286,9 +289,21 @@ class AppStore extends ChangeNotifier {
         pushServerSecret = (d['pushServerSecret'] as String?) ?? '';
         cloud.pushServerUrl = pushServerUrl;
         cloud.pushServerSecret = pushServerSecret;
-        lockEnabled = (d['lockEnabled'] as bool?) ?? false;
-        useBiometrics = (d['useBiometrics'] as bool?) ?? true;
-        lockGraceSeconds = (d['lockGraceSeconds'] as int?) ?? 30;
+        _lockDefaultMigratedV2 = (d['lockDefaultMigratedV2'] as bool?) ?? false;
+        if (!_lockDefaultMigratedV2) {
+          _lockDefaultMigratedV2 = true;
+          lockEnabled = true;
+          useBiometrics = true;
+          lockGraceSeconds = 5;
+          isUnlocked = false;
+        } else {
+          lockEnabled = (d['lockEnabled'] as bool?) ?? true;
+          useBiometrics = (d['useBiometrics'] as bool?) ?? true;
+          lockGraceSeconds = (d['lockGraceSeconds'] as int?) ?? 5;
+          if (!lockEnabled) {
+            isUnlocked = true;
+          }
+        }
         contacts = ((d['contacts'] as List<dynamic>?) ?? const <dynamic>[])
             .map((dynamic e) => MemberProfile.fromJson(JsonMap.from(e as Map)))
             .toList();

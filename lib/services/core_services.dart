@@ -304,12 +304,20 @@ class AuthLockService {
     }
   }
  
+  static Future<bool> canUseDeviceAuth() async {
+    try {
+      return await _localAuth.isDeviceSupported();
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<bool> authenticateBiometric() async {
     try {
       return await _localAuth.authenticate(
         localizedReason: 'tranceferのロックを解除します',
         options: const AuthenticationOptions(
-          biometricOnly: true,
+          biometricOnly: false,
           stickyAuth: true,
         ),
       );

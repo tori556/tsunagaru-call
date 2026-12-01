@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
  
 import 'package:file_picker/file_picker.dart';
@@ -52,6 +53,15 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _watchedPeerUid;
   Map<String, dynamic>? _peerPresence;
   Timer? _presenceRefreshTimer;
+  final ScrollController _scrollCtrl = ScrollController();
+  StreamSubscription<Map<String, dynamic>>? _groupTypingSub;
+  String? _watchedGroupId;
+  List<String> _remoteTypingNames = <String>[];
+  List<String> _cloudMemberIds = <String>[];
+  Timer? _typingStopTimer;
+  String? _lastTrackedMessageId;
+  int _lastTrackedMessageCount = 0;
+  bool _didInitialScroll = false;
 
   @override
   void initState() {
@@ -62,9 +72,10 @@ class _ChatScreenState extends State<ChatScreen> {
       if (g.draft.isNotEmpty) {
         _inputCtrl.text = g.draft;
       }
+      _ensureGroupTypingWatch(g.id);
       _ensurePeerPresenceWatch(g);
     }
-    _presenceRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    _presenceRefreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (mounted) setState(() {});
     });
     _playerSub = _audioPlayer.playerStateStream.listen((PlayerState st) {
@@ -77,8 +88,21 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     widget.store.clearActiveGroup(widget.groupId);
+    if (_isTyping) {
+      unawaited(
+        widget.store.cloud.setTypingStatus(
+          groupId: widget.groupId,
+          typing: false,
+          shareTyping: widget.store.shareTypingStatus,
+          displayName: widget.store.myName,
+        ),
+      );
+    }
+    _typingStopTimer?.cancel();
+    _groupTypingSub?.cancel();
     _peerPresenceSub?.cancel();
     _presenceRefreshTimer?.cancel();
+    _scrollCtrl.dispose();
     _playerSub?.cancel();
     _inputCtrl.dispose();
     _searchCtrl.dispose();
@@ -90,14 +114,44 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _resolveDirectPeerUid(ChatGroup group) {
     final myUid = widget.store.cloud.uid;
     if (myUid == null || myUid.isEmpty) return null;
-    final others = group.memberUids
+    final combined = <String>{...group.memberUids, ..._cloudMemberIds};
+    final others = combined
         .where((String u) => u.isNotEmpty && u != myUid)
-        .toSet()
         .toList();
     if (others.length == 1 && group.members.length <= 2) {
       return others.first;
     }
     return null;
+  }
+
+  void _ensureGroupTypingWatch(String groupId) {
+    if (_watchedGroupId == groupId) return;
+    _watchedGroupId = groupId;
+    _groupTypingSub?.cancel();
+    _groupTypingSub = null;
+    _remoteTypingNames = <String>[];
+    _cloudMemberIds = <String>[];
+    _groupTypingSub = widget.store.cloud
+        .watchGroupTypingAndMembers(groupId)
+        .listen((Map<String, dynamic> info) {
+      if (!mounted) return;
+      final nextTyping =
+          (info['typingNames'] as List<dynamic>? ?? const <dynamic>[])
+              .map((dynamic e) => e.toString())
+              .toList();
+      final nextMembers =
+          (info['memberIds'] as List<dynamic>? ?? const <dynamic>[])
+              .map((dynamic e) => e.toString())
+              .toList();
+      setState(() {
+        _remoteTypingNames = nextTyping;
+        _cloudMemberIds = nextMembers;
+      });
+      final g = _group;
+      if (g != null) {
+        _ensurePeerPresenceWatch(g);
+      }
+    });
   }
 
   void _ensurePeerPresenceWatch(ChatGroup group) {
@@ -116,18 +170,206 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
+  void _setLocalTyping(String groupId, bool typing) {
+    _typingStopTimer?.cancel();
+    final changed = typing != _isTyping;
+    _isTyping = typing;
+    if (typing) {
+      _typingStopTimer = Timer(const Duration(seconds: 5), () {
+        if (!mounted) return;
+        _isTyping = false;
+        unawaited(
+          widget.store.cloud.setTypingStatus(
+            groupId: groupId,
+            typing: false,
+            shareTyping: widget.store.shareTypingStatus,
+            displayName: widget.store.myName,
+          ),
+        );
+      });
+    }
+    if (changed || typing) {
+      unawaited(
+        widget.store.cloud.setTypingStatus(
+          groupId: groupId,
+          typing: typing,
+          shareTyping: widget.store.shareTypingStatus,
+          displayName: widget.store.myName,
+        ),
+      );
+    }
+  }
+
+  void _scrollToBottom({bool animated = true}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      final target = _scrollCtrl.position.maxScrollExtent;
+      if (animated) {
+        _scrollCtrl.animateTo(
+          target,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOut,
+        );
+      } else {
+        _scrollCtrl.jumpTo(target);
+      }
+    });
+  }
+
+  String _csvCell(String raw) {
+    final escaped = raw.replaceAll('"', '""');
+    if (escaped.contains(',') ||
+        escaped.contains('"') ||
+        escaped.contains('\n') ||
+        escaped.contains('\r')) {
+      return '"$escaped"';
+    }
+    return escaped;
+  }
+
+  Future<void> _exportPollToCsv(ChatGroup group, ChatMessage message) async {
+    final poll = message.poll;
+    if (poll == null) return;
+    try {
+      var totalVotes = 0;
+      for (var i = 0; i < poll.options.length; i++) {
+        totalVotes += (poll.votes[i.toString()] ?? const <String>[]).length;
+      }
+
+      final now = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      final stamp =
+          '${now.year}${two(now.month)}${two(now.day)}_${two(now.hour)}${two(now.minute)}${two(now.second)}';
+      final humanTime =
+          '${now.year}/${two(now.month)}/${two(now.day)} ${two(now.hour)}:${two(now.minute)}:${two(now.second)}';
+
+      final lines = <String>[
+        '項目,内容',
+        'グループ名,${_csvCell(group.name)}',
+        '質問,${_csvCell(poll.question)}',
+        '作成者,${_csvCell(message.sender)}',
+        '出力日時,${_csvCell(humanTime)}',
+        '総投票数,$totalVotes',
+        '',
+        '番号,選択肢,得票数,得票率(%),投票者一覧',
+      ];
+
+      final voterRows = <String>[];
+      for (var i = 0; i < poll.options.length; i++) {
+        final option = poll.options[i];
+        final voters = poll.votes[i.toString()] ?? const <String>[];
+        final rate = totalVotes == 0
+            ? '0.0%'
+            : '${(voters.length * 100 / totalVotes).toStringAsFixed(1)}%';
+        lines.add(
+          '${i + 1},${_csvCell(option)},${voters.length},$rate,${_csvCell(voters.join("、"))}',
+        );
+        for (final voter in voters) {
+          voterRows.add('${_csvCell(voter)},${_csvCell(option)}');
+        }
+      }
+
+      if (voterRows.isNotEmpty) {
+        lines.add('');
+        lines.add('投票者,選択した項目');
+        lines.addAll(voterRows);
+      }
+
+      final csvText = '${lines.join('\r\n')}\r\n';
+      final bytes = <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(csvText)];
+      final fileName = 'trancefer_poll_$stamp.csv';
+
+      File? savedFile;
+      final candidateDirs = <Directory>[
+        Directory('/storage/emulated/0/Download'),
+      ];
+      try {
+        final extDownloads = await getExternalStorageDirectories(
+          type: StorageDirectory.downloads,
+        );
+        if (extDownloads != null) {
+          candidateDirs.addAll(extDownloads);
+        }
+      } catch (_) {}
+      try {
+        candidateDirs.add(await getApplicationDocumentsDirectory());
+      } catch (_) {}
+
+      for (final dir in candidateDirs) {
+        try {
+          if (!await dir.exists()) {
+            await dir.create(recursive: true);
+          }
+          final f = File('${dir.path}/$fileName');
+          await f.writeAsBytes(bytes, flush: true);
+          savedFile = f;
+          break;
+        } catch (_) {
+          continue;
+        }
+      }
+
+      if (savedFile == null) {
+        throw Exception('保存先フォルダに書き込めませんでした');
+      }
+
+      final filePath = savedFile.path;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('投票結果を保存しました: $fileName'),
+            action: SnackBarAction(
+              label: '開く',
+              onPressed: () {
+                unawaited(OpenFilex.open(filePath));
+              },
+            ),
+          ),
+        );
+      }
+      try {
+        await OpenFilex.open(filePath);
+      } catch (_) {}
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('投票結果の保存に失敗しました: $e')),
+        );
+      }
+    }
+  }
+
   String _formatPeerStatusLine(ChatGroup group) {
     final peerUid = _resolveDirectPeerUid(group);
+    final p = _peerPresence;
+    final now = DateTime.now();
+
+    // 1. 相手が入力中かどうかを優先表示（自分の入力状態は表示しない）
+    if (_remoteTypingNames.isNotEmpty) {
+      if (peerUid != null) {
+        return '入力中...';
+      }
+      return '${_remoteTypingNames.join("・")}が入力中...';
+    }
+    if (peerUid != null && p != null) {
+      final allowTyping = p['shareTypingStatus'] != false;
+      final typingGroupId = (p['typingGroupId'] ?? '').toString();
+      final typingAt = p['typingAt'] as DateTime?;
+      final isTypingFresh =
+          typingAt != null && now.difference(typingAt).inSeconds.abs() <= 20;
+      if (allowTyping && typingGroupId == group.id && isTypingFresh) {
+        return '入力中...';
+      }
+    }
+
     if (peerUid == null) {
       return '${group.members.length}人';
     }
-    final p = _peerPresence;
     if (p == null) return 'オフライン';
     final allowOnline = p['showOnlineStatus'] != false;
     final allowLastSeen = p['showLastSeen'] != false;
     final isFlagOnline = p['online'] == true;
     final lastSeen = p['lastSeenAt'] as DateTime?;
-    final now = DateTime.now();
     final isFresh =
         lastSeen != null && now.difference(lastSeen).inSeconds <= 90;
 
@@ -150,7 +392,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     return 'オフライン';
   }
- 
+
   Future<void> _sendNow({Duration? delay}) async {
     final text = _inputCtrl.text.trim();
     if (text.isEmpty) return;
@@ -166,6 +408,8 @@ class _ChatScreenState extends State<ChatScreen> {
       scheduleDelay: delay,
     );
     _inputCtrl.clear();
+    _setLocalTyping(widget.groupId, false);
+    _scrollToBottom(animated: true);
     if (!mounted) return;
     setState(() {
       _replyTarget = null;
@@ -1583,10 +1827,31 @@ class _ChatScreenState extends State<ChatScreen> {
           }
         }
  
+        _ensureGroupTypingWatch(group.id);
         _ensurePeerPresenceWatch(group);
-        final statusLine = _isTyping && widget.store.shareTypingStatus
-            ? '入力中...'
-            : _formatPeerStatusLine(group);
+        final statusLine = _formatPeerStatusLine(group);
+
+        if (!_searching && visibleMessages.isNotEmpty) {
+          final latestId = visibleMessages.last.id;
+          final msgCount = visibleMessages.length;
+          if (!_didInitialScroll) {
+            _didInitialScroll = true;
+            _lastTrackedMessageId = latestId;
+            _lastTrackedMessageCount = msgCount;
+            _scrollToBottom(animated: false);
+            Future<void>.delayed(const Duration(milliseconds: 180), () {
+              if (mounted) _scrollToBottom(animated: false);
+            });
+          } else if (latestId != _lastTrackedMessageId ||
+              msgCount > _lastTrackedMessageCount) {
+            _lastTrackedMessageId = latestId;
+            _lastTrackedMessageCount = msgCount;
+            _scrollToBottom(animated: true);
+            Future<void>.delayed(const Duration(milliseconds: 160), () {
+              if (mounted) _scrollToBottom(animated: true);
+            });
+          }
+        }
  
         final activeExpire = _expireOverride ?? widget.store.defaultExpireHours;
  
@@ -1687,6 +1952,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               Expanded(
                 child: ListView.builder(
+                  controller: _scrollCtrl,
                   padding: const EdgeInsets.all(12),
                   itemCount: visibleMessages.length,
                   itemBuilder: (_, int i) {
@@ -1766,6 +2032,27 @@ class _ChatScreenState extends State<ChatScreen> {
                                       ),
                                     ),
                                   ),
+                                Align(
+                                  alignment: Alignment.centerRight,
+                                  child: TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 2,
+                                      ),
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () => _exportPollToCsv(group, m),
+                                    icon: const Icon(
+                                      Icons.table_chart_outlined,
+                                      size: 16,
+                                    ),
+                                    label: const Text(
+                                      '結果をスプレッドシート(CSV)で保存',
+                                      style: TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                ),
                               ],
                               if (m.reactions.isNotEmpty)
                                 Padding(
@@ -1927,10 +2214,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           ),
                           onChanged: (String value) {
                             widget.store.updateDraft(group.id, value);
-                            final nextTyping = value.trim().isNotEmpty;
-                            if (nextTyping != _isTyping) {
-                              setState(() => _isTyping = nextTyping);
-                            }
+                            _setLocalTyping(group.id, value.trim().isNotEmpty);
                           },
                           onSubmitted: (_) => _sendNow(),
                         ),
